@@ -22,7 +22,14 @@ namespace {
 inline constexpr int kDirectKeys      = 32;
 inline constexpr int kDirectQStride   = kCausalHeadDim + 8;
 inline constexpr int kDirectPStride   = kDirectKeys + 8;
-inline constexpr int kStagedKeyStride = kCausalHeadDim + 8;
+inline constexpr int kStagedKeyStride = kCausalHeadDim;
+
+// Zero-conflict SMEM chunk bijection for kStagedKeyStride=256 (32 x 16B chunks per key).
+// Guarantees qw_max=1 (zero bank conflicts) across K reads, V reads, and INT8 commit STS.128.
+__device__ __forceinline__ int staged_kv_chunk(int row, int c) {
+    const int c_swiz = ((c & 3) << 3) | ((c >> 2) ^ ((c & 1) | ((c & 2) << 1)));
+    return c_swiz ^ (row & 7);
+}
 
 __host__ __device__ constexpr std::size_t direct_i8_smem_bytes(int tiles) {
     return static_cast<std::size_t>(tiles) * (8 * kDirectQStride + 8 * kDirectPStride) *
@@ -515,11 +522,14 @@ __global__ void __launch_bounds__(Tiles * 32, kStagedMinBlocks<Tiles>)
 
         const int b_sel  = qp * 4 + (lane & 3) + hi * 16;
         const int c_sel  = qp * 4 + (((lane >> 1) & 1) << 1);
-        const int v_dim  = (qp + 4 * hi) * 16;
+        const int v_c0   = (qp + 4 * hi) * 2;
         const half* qrow = q_s + (row0 + r) * kDirectQStride;
         half* p_w        = p_s + row0 * kDirectPStride;
         const half* prow = p_w + r * kDirectPStride;
         const half* krow = kv_s + b_sel * kStagedKeyStride;
+
+        // Single loop-invariant swizzled base chunk; par/cp/sub are compile-time XOR offsets.
+        const int v_base = staged_kv_chunk(lane & 3, v_c0);
 
         constexpr int kChunks = kDirectKeys * 16;
         constexpr int kMine   = (kChunks + Warps * 32 - 1) / (Warps * 32);
@@ -530,30 +540,35 @@ __global__ void __launch_bounds__(Tiles * 32, kStagedMinBlocks<Tiles>)
                          int off0) {
 #pragma unroll
             for (int j = 0; j < kMine; ++j) {
-                const int c     = min(tid + j * Warps * 32, kChunks - 1);
-                const int key   = c >> 4;
-                const int piece = c & 15;
-                codes[j]        = __ldg(reinterpret_cast<const uint4*>(
-                    pages + kv::Int8G64Layout::code_offset(record, kvh, piece * 16, off0 + key)));
-                code_scale[j] =
-                    scales[kv::Int8G64Layout::scale_offset(record, kvh, piece >> 2, off0 + key)];
+                const int c = tid + j * Warps * 32;
+                if (c < kChunks) {
+                    const int key   = c >> 4;
+                    const int piece = c & 15;
+                    codes[j]        = __ldg(reinterpret_cast<const uint4*>(
+                        pages + kv::Int8G64Layout::code_offset(record, kvh, piece * 16, off0 + key)));
+                    code_scale[j] =
+                        scales[kv::Int8G64Layout::scale_offset(record, kvh, piece >> 2, off0 + key)];
+                }
             }
         };
         auto commit = [&](int k0, bool mask_v) {
 #pragma unroll
             for (int j = 0; j < kMine; ++j) {
-                const int c     = min(tid + j * Warps * 32, kChunks - 1);
-                const int key   = c >> 4;
-                const int piece = c & 15;
-                half sc         = code_scale[j];
-                const bool live = mask_v ? (k0 + key <= max_pos && k0 + key < window)
-                                         : (k0 + key < window);
-                if (!live) sc = __ushort_as_half(0);
-                uint4 lo, hi16;
-                direct_dequant16(codes[j], sc, lo, hi16);
-                half* dst                          = kv_s + key * kStagedKeyStride + piece * 16;
-                *reinterpret_cast<uint4*>(dst)     = lo;
-                *reinterpret_cast<uint4*>(dst + 8) = hi16;
+                const int c = tid + j * Warps * 32;
+                if (c < kChunks) {
+                    const int key   = c >> 4;
+                    const int piece = c & 15;
+                    half sc         = code_scale[j];
+                    const bool live = mask_v ? (k0 + key <= max_pos && k0 + key < window)
+                                             : (k0 + key < window);
+                    if (!live) sc = __ushort_as_half(0);
+                    uint4 lo, hi16;
+                    direct_dequant16(codes[j], sc, lo, hi16);
+                    half* row_dst = kv_s + key * kStagedKeyStride;
+                    *reinterpret_cast<uint4*>(row_dst + staged_kv_chunk(key, piece * 2) * 8) = lo;
+                    *reinterpret_cast<uint4*>(row_dst + staged_kv_chunk(key, piece * 2 + 1) * 8) =
+                        hi16;
+                }
             }
         };
 
@@ -570,10 +585,12 @@ __global__ void __launch_bounds__(Tiles * 32, kStagedMinBlocks<Tiles>)
             float s2[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
             for (int c = 0; c < 16; ++c) {
-                const uint4 lo   = *reinterpret_cast<const uint4*>(krow + c * 16);
-                const uint4 hi16 = *reinterpret_cast<const uint4*>(krow + c * 16 + 8);
-                const uint4 a0   = *reinterpret_cast<const uint4*>(qrow + c * 16);
-                const uint4 a1   = *reinterpret_cast<const uint4*>(qrow + c * 16 + 8);
+                const uint4 lo =
+                    *reinterpret_cast<const uint4*>(krow + staged_kv_chunk(b_sel, c * 2) * 8);
+                const uint4 hi16 =
+                    *reinterpret_cast<const uint4*>(krow + staged_kv_chunk(b_sel, c * 2 + 1) * 8);
+                const uint4 a0 = *reinterpret_cast<const uint4*>(qrow + c * 16);
+                const uint4 a1 = *reinterpret_cast<const uint4*>(qrow + c * 16 + 8);
                 volta_qpn_mma(s, a0.x, a0.y, lo.x, lo.y);
                 volta_qpn_mma(s2, a0.z, a0.w, lo.z, lo.w);
                 volta_qpn_mma(s, a1.x, a1.y, hi16.x, hi16.y);
@@ -606,13 +623,15 @@ __global__ void __launch_bounds__(Tiles * 32, kStagedMinBlocks<Tiles>)
 
 #pragma unroll
             for (int ks = 0; ks < 8; ++ks) {
-                const half* vrow  = kv_s + (ks * 4 + (lane & 3)) * kStagedKeyStride + v_dim;
-                const unsigned a0 = (ks & 1) ? pa[ks >> 1].z : pa[ks >> 1].x;
-                const unsigned a1 = (ks & 1) ? pa[ks >> 1].w : pa[ks >> 1].y;
+                const half* vrow  = kv_s + (ks * 4 + (lane & 3)) * kStagedKeyStride;
+                const int par     = ks & 1;
+                const unsigned a0 = par ? pa[ks >> 1].z : pa[ks >> 1].x;
+                const unsigned a1 = par ? pa[ks >> 1].w : pa[ks >> 1].y;
 #pragma unroll
                 for (int cp = 0; cp < 2; ++cp) {
-                    const uint4 lo   = *reinterpret_cast<const uint4*>(vrow + cp * 128);
-                    const uint4 hi16 = *reinterpret_cast<const uint4*>(vrow + cp * 128 + 8);
+                    const int vc_lo  = v_base ^ ((par ^ cp) << 2);
+                    const uint4 lo   = *reinterpret_cast<const uint4*>(vrow + vc_lo * 8);
+                    const uint4 hi16 = *reinterpret_cast<const uint4*>(vrow + (vc_lo ^ 9) * 8);
                     direct_mma_row_row(o[cp * 4 + 0], a0, a1, lo.x, lo.y);
                     direct_mma_row_row(o[cp * 4 + 1], a0, a1, lo.z, lo.w);
                     direct_mma_row_row(o[cp * 4 + 2], a0, a1, hi16.x, hi16.y);

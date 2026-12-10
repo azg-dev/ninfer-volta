@@ -31,6 +31,14 @@ Int8KvCausalPlan select_int8_kv_causal_plan(int heads, int width, int batch, Con
     const int tiles_per_row = (heads == 24 ? 4 : 2) * tiles;
     const std::int64_t sms  = multiprocessor_count;
     const auto split_target = [&](int query_tiles) {
+#if NINFER_TARGET_V100
+        // W=1 uses 1-warp direct_i8 CTAs (4.8 KB SMEM): 2*sms starves Volta at 2 warps/SM.
+        // 8*sms at >=32K saturates HBM2 while 4*sms keeps short-context merge overhead low.
+        if (family == Int8KvFamily::Grouped && width == 1) {
+            const auto budget = (bucket >= ContextBucket::K32) ? (8 * sms) : (4 * sms);
+            return causal_partition_target(budget, query_tiles);
+        }
+#endif
         const auto budget =
             heads == 24 || width <= 4 ||
                     causal_query_tiles_underfill_sms(query_tiles, multiprocessor_count)
