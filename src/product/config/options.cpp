@@ -364,6 +364,9 @@ ParsedOptions parse(int argc, char** argv, EntryPoint entry,
         case Field::ModelPath:
             engine.artifact_path = path();
             break;
+        case Field::NgramTable:
+            engine.ngram_table_path = path();
+            break;
         case Field::ChatTemplate:
             engine.chat_template_path = path();
             break;

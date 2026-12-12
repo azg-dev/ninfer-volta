@@ -86,7 +86,14 @@ ConstructedModel construct_model(EngineOptions& options) {
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     artifact::Reader reader(options.artifact_path);
     inspect.complete();
-    switch (models::resolve_architecture(reader.directory())) {
+    const auto architecture = models::resolve_architecture(reader.directory());
+    if (!options.ngram_table_path.empty()) {
+        if (architecture != models::Architecture::Qwen4)
+            throw std::invalid_argument("--ngram-table requires Qwen4 with PLE");
+        if (options.deployment && options.deployment->ranks.size() > 1)
+            throw std::invalid_argument("external BF16 PLE requires single-rank Host placement");
+    }
+    switch (architecture) {
     case models::Architecture::Glm5Next: {
 #if NINFER_ENABLE_DISTRIBUTED
         if (options.deployment && options.deployment->ranks.size() > 1) {

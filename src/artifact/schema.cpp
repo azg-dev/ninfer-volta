@@ -252,8 +252,11 @@ void parse_objects(Directory& out, const Json& objects) {
     }
 }
 
-void parse_components(Directory& out, const Json& values) {
-    if (!values.is_object() || !values.contains("text")) {
+void parse_components(Directory& out, const Json& values, DirectoryRole role) {
+    if (role == DirectoryRole::NgramTable) {
+        if (!values.is_object() || values.size() != 1 || !values.contains("ngram"))
+            throw ArtifactError("expected a standalone ngram component");
+    } else if (!values.is_object() || !values.contains("text")) {
         throw ArtifactError("components must contain text");
     }
     for (const auto& [name, value] : values.items()) {
@@ -341,13 +344,13 @@ void parse_uses(Directory& out, const Json& values) {
 
 } // namespace
 
-Directory parse_directory(const Json& root, std::string_view entry_name) {
+Directory parse_directory(const Json& root, std::string_view entry_name, DirectoryRole role) {
     require_members(root, {"components", "objects", "bindings", "uses", "files"},
                     {"metadata", "provenance"}, "directory");
     Directory out;
     parse_files(out, root.at("files"), entry_name);
     parse_objects(out, root.at("objects"));
-    parse_components(out, root.at("components"));
+    parse_components(out, root.at("components"), role);
     const auto& bindings = root.at("bindings");
     if (!bindings.is_object()) { throw ArtifactError("bindings must be an object"); }
     for (const auto& [name, value] : bindings.items()) {

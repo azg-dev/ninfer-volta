@@ -13,7 +13,14 @@
 namespace ninfer::models::qwen4 {
 Startup::Startup(const artifact::Reader& definition_source, const artifact::Reader& rank_source,
                  const EngineOptions& options, Device device)
-    : reader_(rank_source), definition_(read_definition(definition_source, load_options(options))) {
+    : external_table_(options.ngram_table_path), reader_(rank_source),
+      definition_(read_definition(definition_source, load_options(options), external_table_)) {
+    const auto initial = external_table_.empty() ? ple::Placement::Disk : ple::Placement::Host;
+    if (!external_table_.empty()) {
+        if (options.ple_placement == PlePlacement::Disk)
+            definition_->ple_parameters().require_placement(ple::Placement::Disk);
+        ple::require_host_placement();
+    }
     if (options.deployment) {
         const auto parallel = plan_parallel(*definition_, *options.deployment);
         if (parallel.ranks.size() != 1)
@@ -23,7 +30,7 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
         options.max_concurrency, 1,
         options.use_cuda_graph && options.purpose == EnginePurpose::Generation));
     disk_profile_ = execution::describe_model(*definition_);
-    auto resident = resolve_load(reader_, definition_, device);
+    auto resident = resolve_load(reader_, definition_, device, {}, initial);
     if (definition_->config().text.ple) {
         auto with_placement = [&](ple::Placement placement) {
             auto profile           = std::make_shared<execution::ModelProfile>(*disk_profile_);
@@ -34,18 +41,20 @@ Startup::Startup(const artifact::Reader& definition_source, const artifact::Read
             host_profile_     = with_placement(ple::Placement::Host);
             host_table_bytes_ = ple::host::Table::memory_bytes(definition_->ple_parameters());
         }
-        device_profile_  = with_placement(ple::Placement::Device);
-        auto device_plan = resolve_load(reader_, definition_, device, {}, ple::Placement::Device);
-        device_table_bytes_ = device_plan.materialization().device_capacity_bytes -
-                              resident.materialization().device_capacity_bytes +
-                              definition_->ple_parameters().shards.size() * sizeof(Nf4Bf16Lut);
+        if (external_table_.empty()) {
+            device_profile_  = with_placement(ple::Placement::Device);
+            auto device_plan = resolve_load(reader_, definition_, device, {}, ple::Placement::Device);
+            device_table_bytes_ = device_plan.materialization().device_capacity_bytes -
+                                  resident.materialization().device_capacity_bytes +
+                                  definition_->ple_parameters().shards.size() * sizeof(Nf4Bf16Lut);
+        }
     }
     placements_.push_back({WeightPlacement::Resident,
                            resident.materialization().device_capacity_bytes,
                            resident.materialization().host_capacity_bytes});
     offload_ = describe_moe_plan(*disk_profile_, options.moe);
     if (offload_) {
-        const auto host = resolve_load(reader_, definition_, device, Device::cpu());
+        const auto host = resolve_load(reader_, definition_, device, Device::cpu(), initial);
         placements_.push_back({WeightPlacement::HostExperts,
                                host.materialization().device_capacity_bytes,
                                host.materialization().host_capacity_bytes});
@@ -87,6 +96,18 @@ Startup::plan(DeviceContext& device, const EngineOptions& options, WeightPlaceme
     };
 
     if (!definition_->config().text.ple) return try_plan(std::nullopt);
+    if (!external_table_.empty()) {
+        // The global offer already excludes model weights and media. Deduct those separately
+        // from the node-local estimate only while they are still pending.
+        auto local = ple::numa_host_bytes();
+        const auto charge = [&](std::size_t bytes) { local = local > bytes ? local - bytes : 0; };
+        if (options.enable_vision) charge(options.media_live_bytes);
+        if (!materialized)
+            for (const auto& choice : placements_)
+                if (choice.placement == placement) charge(choice.host_bytes);
+        available_host_bytes = std::min(available_host_bytes, local);
+        return try_plan(ple::Placement::Host);
+    }
     if (materialized) return try_plan(materialized->ple_placement);
     switch (options.ple_placement) {
     case PlePlacement::Host:
@@ -120,7 +141,7 @@ std::unique_ptr<ModelShard> Startup::materialize(DeviceContext& device, const Ex
 
 void Startup::check_host_weight_budget(const EngineOptions& options, std::size_t weight_bytes,
                                        std::size_t available) const {
-    if (options.ple_placement != PlePlacement::Host) return;
+    if (external_table_.empty() && options.ple_placement != PlePlacement::Host) return;
     ple::require_host_placement();
     if (definition_->config().text.ple)
         (void)ple::host_execution_budget(available, weight_bytes, host_table_bytes_);
@@ -130,6 +151,11 @@ void Startup::describe_load(LoadSummary& summary, const ModelShard& model) const
     const auto& table = model.ple_table();
     if (const auto* host = std::get_if<ple::host::Table>(&table)) {
         summary.ple = PleLoadSummary{ResolvedPlePlacement::Host, host->memory_bytes()};
+        if (!external_table_.empty()) {
+            summary.ple->external_path = external_table_;
+            summary.ple->rows = model.definition().ple_parameters().rows;
+            summary.ple->row_width = host->row_geometry().elements;
+        }
         summary.artifact_bytes_read += host->read_bytes();
         summary.host_object_count += model.definition().ple_parameters().shards.size();
     } else if (const auto* disk = std::get_if<std::shared_ptr<const ple::disk::Table>>(&table)) {
@@ -210,6 +236,8 @@ std::string prefill_signature(const ModelDefinition& model, const moe::Plan* moe
         {"ple", c.ple ? Json{c.ple->layer, c.ple->shards, c.ple->rows_per_shard, c.ple->embedding,
                              c.ple->row_width}
                       : Json(nullptr)}};
+    if (c.ple && model.ple_parameters().external)
+        facts["external_bf16_ple"] = model.ple_parameters().table_sha256;
     if (const auto& draft = model.config().draft)
         facts["draft_context"] = {draft->num_hidden_layers, draft->sliding_window.value(),
                                   draft->target_layer_ids, draft->is_causal};

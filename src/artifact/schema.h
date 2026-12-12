@@ -108,7 +108,9 @@ struct Directory {
 };
 
 [[nodiscard]] Json parse_json(std::string_view text, std::string_view label);
-[[nodiscard]] Directory parse_directory(const Json& root, std::string_view entry_name);
+enum class DirectoryRole { Model, NgramTable };
+[[nodiscard]] Directory parse_directory(const Json& root, std::string_view entry_name,
+                                        DirectoryRole role = DirectoryRole::Model);
 
 // Shared cold-data primitives. Architecture config parsers use these without moving their
 // field sets or mathematical constraints into the container schema.

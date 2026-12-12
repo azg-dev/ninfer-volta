@@ -16,6 +16,7 @@ struct Table::Impl {
     std::size_t max_segments = 0;
 
     Impl(const artifact::Reader& reader, LookupParameters params) : parameters(std::move(params)) {
+        parameters.require_placement(Placement::Disk);
         std::vector<artifact::ObjectHandle> objects;
         objects.reserve(parameters.shards.size());
         for (const auto& shard : parameters.shards) objects.push_back(shard.object);

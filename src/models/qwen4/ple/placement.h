@@ -15,6 +15,9 @@ public:
 
 void require_host_placement();
 
+// Upper bound for external tables under the calling thread's cpuset and NUMA policy.
+[[nodiscard]] std::size_t numa_host_bytes();
+
 // The offer excludes ordinary model weights and media. Only a pending table is charged here.
 // The returned offer still includes Host execution and control allocations.
 [[nodiscard]] std::size_t host_execution_budget(std::size_t offered, std::size_t required_runtime,

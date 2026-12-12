@@ -22,7 +22,7 @@ struct Reader::Impl {
     mutable std::vector<std::unique_ptr<io::ReadOnlyFile>> files;
     mutable std::vector<std::optional<WeightGeometry>> geometries;
 
-    explicit Impl(const std::filesystem::path& path) : entry(path) {
+    Impl(const std::filesystem::path& path, DirectoryRole role) : entry(path) {
         auto file    = std::make_unique<io::ReadOnlyFile>(entry);
         auto& header = entry_header;
         file->read_exact(0, header);
@@ -37,7 +37,7 @@ struct Reader::Impl {
             throw ArtifactError(entry.string() + ": expected NInfer v3 entry magic");
         }
         const auto json_bytes = read_u64_le(header.data() + 8);
-        if (!json_bytes || json_bytes > file->bytes() - kHeaderBytes ||
+        if ((role == DirectoryRole::NgramTable && json_bytes > (1U << 20)) || !json_bytes || json_bytes > file->bytes() - kHeaderBytes ||
             json_bytes > std::numeric_limits<std::size_t>::max()) {
             throw ArtifactError(entry.string() + ": invalid directory length");
         }
@@ -45,7 +45,7 @@ struct Reader::Impl {
         std::string text(static_cast<std::size_t>(json_bytes), '\0');
         file->read_exact(kHeaderBytes, std::as_writable_bytes(std::span(text.data(), text.size())));
         directory =
-            parse_directory(parse_json(text, "artifact directory"), entry.filename().string());
+            parse_directory(parse_json(text, "artifact directory"), entry.filename().string(), role);
         entry_payload_start = align_up(checked_add(kHeaderBytes, json_bytes, "metadata end"),
                                        kPayloadAlignment, "entry payload start");
         const auto expected =
@@ -105,9 +105,9 @@ struct Reader::Impl {
     }
 };
 
-Reader::Reader(const std::filesystem::path& path) {
+Reader::Reader(const std::filesystem::path& path, DirectoryRole role) {
     try {
-        impl_ = std::make_unique<Impl>(path);
+        impl_ = std::make_unique<Impl>(path, role);
     } catch (const std::system_error& e) { throw ArtifactError(e.what()); }
 }
 

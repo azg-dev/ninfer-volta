@@ -4,6 +4,8 @@
 #include "core/weight_view.h"
 
 #include <array>
+#include <filesystem>
+#include <memory>
 #include <span>
 
 namespace ninfer::artifact {
@@ -16,14 +18,21 @@ enum class Placement { Disk, Device, Host };
 
 inline constexpr std::uint32_t kHeads          = 16;
 inline constexpr std::uint32_t kMaxRowElements = 160;
-inline constexpr std::size_t kMaxRowBytes      = kMaxRowElements * 9 / 16;
+inline constexpr std::size_t kMaxNf4RowBytes      = kMaxRowElements * 9 / 16;
+
+enum class Encoding { Nf4, Bf16 };
 
 struct RowGeometry {
     std::uint32_t elements = 0;
+    Encoding encoding = Encoding::Nf4;
 
     [[nodiscard]] bool supported() const noexcept { return elements == 128 || elements == 160; }
 
-    [[nodiscard]] std::size_t bytes() const noexcept { return elements * 9 / 16; }
+    [[nodiscard]] bool bf16() const noexcept { return encoding == Encoding::Bf16; }
+
+    [[nodiscard]] std::size_t bytes() const noexcept {
+        return bf16() ? elements * sizeof(std::uint16_t) : elements * 9 / 16;
+    }
 
     [[nodiscard]] std::uint32_t embedding_elements() const noexcept { return kHeads * elements; }
 
@@ -56,9 +65,19 @@ struct LookupParameters {
     std::vector<TableShard> shards;
     std::uint64_t rows;
     RowGeometry row;
+    // External handles are local to this reader. The definition owns it through materialization.
+    std::shared_ptr<const artifact::Reader> external;
+    std::string table_sha256;
+
+    void require_placement(Placement placement) const;
 
     [[nodiscard]] std::size_t shard_index(std::uint32_t global_row) const;
 };
+
+// The model supplies the addressing contract, never the external table.
+[[nodiscard]] LookupParameters load_external_table(const std::filesystem::path& path,
+                                                    const LookupParameters& main,
+                                                    std::uint32_t vocabulary, std::int32_t eos);
 
 // Parses controls and reads divisors, without materializing table rows or opening I/O backing.
 // The supported representation is complete NF4_G16_E4M3FN/RowPagedG16_4K shards with a common width

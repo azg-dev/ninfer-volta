@@ -36,7 +36,11 @@ Table::Table(const artifact::Reader& reader, const LookupParameters& params)
       bytes_(memory_bytes(params)) {
     uniform_shard_rows_               = params.shards.front().geometry.shape[0];
     constexpr std::size_t block_pages = 512;
-    auto scratch = std::make_unique_for_overwrite<std::byte[]>(block_pages * kArtifactPage);
+    if (row_.bf16() && params.external.get() != &reader)
+        throw artifact::ArtifactError("BF16 PLE requires its own table reader");
+    std::unique_ptr<std::byte[]> scratch;
+    if (!row_.bf16())
+        scratch = std::make_unique_for_overwrite<std::byte[]>(block_pages * kArtifactPage);
     shards_.reserve(params.shards.size());
     for (const auto& shard : params.shards) {
         const auto& tensor   = reader.directory().tensor(shard.object);
@@ -51,6 +55,17 @@ Table::Table(const artifact::Reader& reader, const LookupParameters& params)
         // Advisory only. The immutable backing stays pageable on kernels without THP.
         (void)madvise(address, size, MADV_HUGEPAGE);
         try {
+            if (row_.bf16()) {
+                // Read directly into the final pageable allocation. No scale data or LUT.
+                constexpr std::size_t chunk = 16U << 20;
+                for (std::size_t first = 0; first < size; first += chunk) {
+                    const auto bytes = std::min(chunk, size - first);
+                    reader.read_into(tensor.offset + first, {data.get() + first, bytes});
+                    read_bytes_ += bytes;
+                }
+                shards_.push_back({std::move(data), std::nullopt, shard.row_end});
+                continue;
+            }
             const auto lut   = make_nf4_bf16_lut(shard.divisor);
             const auto pages = geometry.page_count;
             for (std::uint64_t first = 0; first < pages; first += block_pages) {
@@ -95,8 +110,14 @@ Table::Row Table::locate(std::uint32_t global_row) const {
 
 void Table::decode_row(std::uint32_t global_row, std::span<std::uint16_t> output) const {
     if (output.size() != row_.elements) throw std::invalid_argument("invalid PLE Host row width");
-    const auto row = locate(global_row);
-    decode_nf4_row_validated({row.encoded, row_.bytes()}, row.shard->lut, output);
+    copy_row(locate(global_row), output);
+}
+
+void Table::copy_row(Row row, std::span<std::uint16_t> output) const {
+    if (row_.bf16())
+        std::memcpy(output.data(), row.encoded, row_.bytes());
+    else
+        decode_nf4_row_validated({row.encoded, row_.bytes()}, *row.shard->lut, output);
 }
 
 void Table::decode_rows(std::span<const RowRequest> requests,
@@ -107,14 +128,17 @@ void Table::decode_rows(std::span<const RowRequest> requests,
         const auto count = std::min(requests.size(), batch.size());
         for (std::size_t i = 0; i < count; ++i) {
             batch[i] = locate(requests[i].row);
+            if (requests[i].destination >= output.size() / row_.elements)
+                throw std::out_of_range("PLE Host destination exceeds output");
             __builtin_prefetch(batch[i].encoded, 0, 3);
+            if (row_.bf16())
+                for (std::size_t j = 64; j + 64 < row_.bytes(); j += 64)
+                    __builtin_prefetch(batch[i].encoded + j, 0, 3);
             __builtin_prefetch(batch[i].encoded + row_.bytes() - 1, 0, 3);
         }
         for (std::size_t i = 0; i < count; ++i)
-            decode_nf4_row_validated(
-                {batch[i].encoded, row_.bytes()}, batch[i].shard->lut,
-                output.subspan(std::size_t(requests[i].destination) * row_.elements,
-                               row_.elements));
+            copy_row(batch[i], output.subspan(std::size_t(requests[i].destination) * row_.elements,
+                                              row_.elements));
         requests = requests.subspan(count);
     }
 }

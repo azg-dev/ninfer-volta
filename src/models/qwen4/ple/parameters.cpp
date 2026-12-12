@@ -9,6 +9,74 @@
 
 namespace ninfer::models::qwen4::ple {
 
+void LookupParameters::require_placement(Placement placement) const {
+    if (row.bf16() && placement != Placement::Host)
+        throw std::invalid_argument("external BF16 PLE requires Host placement (no disk or device)");
+}
+
+LookupParameters load_external_table(const std::filesystem::path& path, const LookupParameters& main,
+                                     std::uint32_t vocabulary, std::int32_t eos) {
+    using namespace artifact;
+    static_assert(std::endian::native == std::endian::little);
+    auto reader = std::make_shared<Reader>(path, DirectoryRole::NgramTable);
+    const auto& dir = reader->directory();
+    const auto& component = dir.component("ngram");
+    const auto& c = component.config;
+    const auto binding = dir.bindings.find("ngram/table");
+    if (component.target || !component.resources.empty() || !dir.uses.empty() ||
+        dir.bindings.size() != 1 || binding == dir.bindings.end() ||
+        !binding->second.whole_object || dir.objects.size() != 1 || dir.files.size() != 1)
+        throw ArtifactError("expected one complete standalone ngram/table tensor");
+    require_members(c, {"architectures", "model_type", "vocab_size", "eos_token_id",
+                        "ngram_size", "heads_per_ngram", "row_width", "rows", "multipliers",
+                        "head_vocab", "head_offset", "format", "table_sha256"}, {},
+                    "external PLE config");
+    if (c.at("architectures") != Json::array({"Qwen4ExpNgramTable"}) ||
+        c.at("model_type") != "qwen4_exp_ngram" || c.at("format") != "bf16")
+        throw ArtifactError("expected Qwen4ExpNgramTable in BF16 format");
+    auto check = [&](const char* key, std::uint64_t expected) {
+        if (require_u64(c.at(key), key) != expected)
+            throw ArtifactError(std::string("external PLE differs from model: ") + key);
+    };
+    check("vocab_size", vocabulary);
+    check("eos_token_id", eos);
+    check("ngram_size", 3);
+    check("heads_per_ngram", kHeads / 2);
+    check("rows", main.rows);
+    check("row_width", main.row.elements);
+    auto controls = [&](const char* key, const auto& expected) {
+        const auto& values = c.at(key);
+        if (!values.is_array() || values.size() != expected.size())
+            throw ArtifactError(std::string("invalid external PLE controls: ") + key);
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            if (require_u64(values[i], key) != static_cast<std::uint64_t>(expected[i]))
+                throw ArtifactError(std::string("external PLE hash mismatch: ") + key);
+    };
+    controls("multipliers", main.hash.multipliers);
+    controls("head_vocab", main.hash.vocab_sizes);
+    controls("head_offset", main.hash.offsets);
+
+    LookupParameters out{};
+    out.row = {main.row.elements, Encoding::Bf16};
+    out.rows = main.rows;
+    out.hash = main.hash;
+    out.table_sha256 = require_id(c.at("table_sha256"), "table_sha256");
+    if (out.table_sha256.size() != 64 ||
+        out.table_sha256.find_first_not_of("0123456789abcdef") != std::string::npos)
+        throw ArtifactError("invalid external PLE table_sha256");
+    const auto handle = binding->second.parts.front().object;
+    const auto& geometry = reader->geometry(handle);
+    if (!out.row.supported() || !out.rows || out.rows > UINT32_MAX ||
+        geometry.format != QType::BF16 || geometry.layout != QuantLayout::Contiguous ||
+        geometry.shape != Shape{out.rows, out.row.elements} || dir.tensor(handle).offset != 0 ||
+        geometry.bytes != checked_mul(out.rows, out.row.bytes(), "BF16 PLE bytes") ||
+        geometry.bytes != dir.payload_bytes)
+        throw ArtifactError("external PLE requires complete contiguous_le_v1 BF16 rows");
+    out.shards.push_back({handle, geometry, out.rows, 0});
+    out.external = std::move(reader);
+    return out;
+}
+
 std::size_t LookupParameters::shard_index(std::uint32_t global_row) const {
     if (global_row >= rows) throw std::out_of_range("PLE global row exceeds table");
     return std::upper_bound(shards.begin(), shards.end(), global_row,

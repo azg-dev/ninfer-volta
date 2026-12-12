@@ -63,7 +63,8 @@ ops::WeightInput ModelDefinition::input(WeightId id) const {
 const ple::LookupParameters& ModelDefinition::ple_parameters() const { return impl_->ple.value(); }
 
 std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& reader,
-                                                       LoadOptions options) {
+                                                       LoadOptions options,
+                                                       const std::filesystem::path& ngram_table) {
     auto out         = std::make_unique<ModelDefinition::Impl>();
     out->artifact_id = reader.artifact_id();
     out->options     = options;
@@ -80,6 +81,8 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
             loading::bind_dflash2(b, out->config, out->weights.text, options.proposal_head);
     if (out->config.vision)
         out->weights.vision = qwen::bind_vision(b, *out->config.vision, c.hidden);
+    if (!ngram_table.empty() && !c.ple)
+        throw artifact::ArtifactError("--ngram-table requires a model with PLE");
     if (c.ple) {
         const auto table = binder.parameter(
             "text/layers/" + std::to_string(c.ple->layer) + "/ple/table",
@@ -94,6 +97,8 @@ std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader& r
         for (const auto& shard : lookup.shards)
             if (shard.geometry.shape[0] != c.ple->rows_per_shard)
                 throw artifact::ArtifactError("PLE shard rows differ from config");
+        if (!ngram_table.empty())
+            lookup = ple::load_external_table(ngram_table, lookup, c.vocabulary, c.eos);
         out->ple = std::move(lookup);
     }
     const auto bank = [&](MoeWeights& w) {

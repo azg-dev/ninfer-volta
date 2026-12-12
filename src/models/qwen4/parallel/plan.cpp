@@ -16,13 +16,18 @@ RankPlan rank_plan(const ModelDefinition& definition, std::uint32_t size, std::u
     p.rank    = rank;
     p.size    = size;
     p.ep_size = ep_size;
-    if (c.ple) p.ple_placement = size == 1 ? ple::Placement::Disk : ple::Placement::Device;
+    if (c.ple) {
+        const auto& params = definition.ple_parameters();
+        p.ple_placement = size > 1 ? ple::Placement::Device
+                          : params.row.bf16() ? ple::Placement::Host : ple::Placement::Disk;
+        params.require_placement(*p.ple_placement);
+        p.ple_shards = partition_range(static_cast<std::uint32_t>(params.shards.size()), size, rank);
+    }
     p.gdn_keys    = partition_range(c.gdn.key_heads, size, rank);
     p.gdn_values  = partition_range(c.gdn.value_heads, size, rank);
     p.qsa_queries = partition_range(c.qsa.query_heads, size, rank);
     p.qsa_kv      = partition_range(c.qsa.kv_heads, size, rank);
     p.vocabulary  = partition_range(c.vocabulary, size, rank);
-    if (c.ple) p.ple_shards = partition_range(c.ple->shards, size, rank);
     if (c.is_moe()) {
         const auto& m         = c.moe_ffn();
         p.shared_intermediate = partition_range(m.shared_intermediate, size, rank).size;

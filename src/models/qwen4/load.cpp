@@ -41,6 +41,7 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
         placement.reset();
     else if (!placement)
         throw artifact::ArtifactError("missing local Qwen4 PLE placement");
+    if (placement) definition->ple_parameters().require_placement(*placement);
     if (placement == ple::Placement::Host) ple::require_host_placement();
     const auto expert_device = main_experts.value_or(cuda);
     if (cuda.type() != DeviceType::CUDA ||
@@ -82,6 +83,8 @@ ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
         return resolve_load(reader, std::move(definition), device, {}, rank.ple_placement);
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("rank definition belongs to another artifact");
+    if (definition->config().text.ple)
+        definition->ple_parameters().require_placement(ple::Placement::Device);
     if (definition->config().draft)
         throw std::invalid_argument("Qwen4 DFlash2 requires a single GPU");
     if (definition->config().text.ple && rank.ple_placement != ple::Placement::Device)
@@ -112,9 +115,11 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
     PleTable table;
     if (plan.rank_.ple_placement) {
         switch (*plan.rank_.ple_placement) {
-        case ple::Placement::Host:
-            table.emplace<ple::host::Table>(*plan.reader_, definition->ple_parameters());
+        case ple::Placement::Host: {
+            const auto& params = definition->ple_parameters();
+            table.emplace<ple::host::Table>(params.external ? *params.external : *plan.reader_, params);
             break;
+        }
         case ple::Placement::Disk:
             table = std::move(plan.disk_ple_);
             break;

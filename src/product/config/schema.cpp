@@ -11,6 +11,8 @@ namespace {
 
 constexpr FieldSpec kFields[] = {
     {Field::ModelPath, "model.path", "", "", "FILE", "Model artifact (.ninfer).", Scope::Common},
+    {Field::NgramTable, "model.ngram_table", "--ngram-table", "", "FILE",
+     "External Qwen4 BF16 PLE table (.ninfer, host only).", Scope::Common},
     {Field::ChatTemplate, "model.chat_template", "--chat-template", "", "FILE",
      "Chat template override; empty uses the artifact."},
     {Field::Vision, "model.vision", "--vision", "--no-vision", "", "Load Vision resources."},
@@ -414,6 +416,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::LogLevel:
         return enumeration(value,
                            {"trace", "debug", "info", "warning", "error", "critical", "off"});
+    case Field::NgramTable:
     case Field::ModelPath:
     case Field::ServerHost:
     case Field::Prompt:

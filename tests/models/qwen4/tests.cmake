@@ -112,3 +112,7 @@ ninfer_add_test(ninfer_qwen4_dflash2_real_test
   LIBRARIES ninfer_engine)
 set_tests_properties(ninfer_qwen4_dflash2_real_test PROPERTIES
   SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real")
+
+ninfer_add_test(ninfer_ple_bf16_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/ple/test_bf16.cpp"
+  LIBRARIES ninfer_model_loading)

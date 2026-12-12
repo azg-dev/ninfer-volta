@@ -50,6 +50,7 @@ public:
 
     std::shared_ptr<const execution::ModelProfile> profile;
 private:
+    std::filesystem::path external_table_;
     std::shared_ptr<const BatchExecutionPlan> batches_;
     std::vector<WeightCandidate> placements_;
     std::shared_ptr<const moe::Plan> offload_;

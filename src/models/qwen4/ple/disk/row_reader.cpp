@@ -74,7 +74,7 @@ private:
 
 struct CacheEntry {
     std::uint32_t row = none;
-    std::array<std::byte, kMaxRowBytes> bytes;
+    std::array<std::byte, kMaxNf4RowBytes> bytes;
 };
 
 struct alignas(128) CacheSet {
@@ -93,7 +93,7 @@ struct RowReader::Impl {
     struct Row {
         std::uint32_t id = 0, head = none, parts = 0, active = 0;
         const Nf4Bf16Lut* lut = nullptr;
-        std::array<std::byte, kMaxRowBytes> bytes;
+        std::array<std::byte, kMaxNf4RowBytes> bytes;
         std::exception_ptr error;
         bool ready = false, abandoned = false, indexed = false;
     };
@@ -159,7 +159,7 @@ struct RowReader::Impl {
             !count || !per_owner || (cache_bytes && cache_bytes < sizeof(CacheSet)))
             throw std::invalid_argument("invalid PLE row reader resources");
         // Later segments start at a V3 file's 4 KiB-aligned payload prefix. Only the
-        // first segment can straddle a read page; each later segment is at most kMaxRowBytes.
+        // first segment can straddle a read page; each later segment is at most kMaxNf4RowBytes.
         Layout out{
             count,
             per_owner,

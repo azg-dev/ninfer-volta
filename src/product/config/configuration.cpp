@@ -97,6 +97,9 @@ StartupConfigurationView view(const LaunchOptions& launch, EntryPoint entry, con
         case Field::ModelPath:
             value = e.artifact_path.string();
             break;
+        case Field::NgramTable:
+            value = e.ngram_table_path.string();
+            break;
         case Field::ChatTemplate:
             value = e.chat_template_path.string();
             break;

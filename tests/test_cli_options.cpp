@@ -61,9 +61,23 @@ struct Files {
 };
 
 void test_ple_placement(const Files& files) {
+    using ninfer::PlePlacement;
+    require(parse({"ninfer", "model.ninfer", "--prompt", "hello"}).launch.engine.ngram_table_path.empty(),
+            "NF4 must remain the default");
+    const auto external = files.write("[model]\npath = \"model.ninfer\"\n"
+                                      "ngram_table = \"rows.ninfer\"\n");
+    const auto expected_path = external.parent_path() / "rows.ninfer";
+    require(serve({"ninfer-serve", "--config", external.string()}).launch.engine.ngram_table_path ==
+                expected_path, "TOML ngram_table was not resolved relative to its file");
+    require(parse({"ninfer", "--config", external.string(), "--ngram-table", "other.ninfer",
+                   "--prompt", "hello"}).launch.engine.ngram_table_path ==
+                fs::absolute("other.ninfer"), "ngram CLI override failed");
+    require(serve({"ninfer-serve", "model.ninfer", "--ngram-table", "rows.ninfer",
+                   "--ple-placement", "host"}).launch.engine.ngram_table_path ==
+                fs::absolute("rows.ninfer"), "server CLI ignored ngram table");
+    rejection([] { serve({"ninfer-serve", "model.ninfer", "--ngram-table", ""}); });
     const auto path = files.write("[model]\npath = \"model.ninfer\"\n"
                                   "[engine]\nple_placement = \"host\"\n");
-    using ninfer::PlePlacement;
     require(parse({"ninfer", "model.ninfer", "--prompt", "hello"}).launch.engine.ple_placement ==
                 PlePlacement::Auto,
             "default PLE placement differs");
