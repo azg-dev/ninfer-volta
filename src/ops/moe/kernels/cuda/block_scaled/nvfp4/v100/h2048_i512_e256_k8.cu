@@ -15,6 +15,7 @@
 #include <cuda_fp16.h>
 #include <algorithm>
 #include <cstdint>
+#include <mutex>
 #include <type_traits>
 
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
@@ -33,17 +34,41 @@ using v100::fp8_pair_to_half2;
 using v100::inverse_pow2;
 using v100::nvfp4_word_to_half2x4;
 
+__device__ __forceinline__ bool is_normal_f32(float x) {
+    const unsigned exp = __float_as_uint(x) & 0x7f800000u;
+    return exp != 0u && exp != 0x7f800000u;
+}
+
+__device__ __forceinline__ bool try_hoist_div_scale(float inv, float divisor, float& out_f) {
+    const float f = inv / divisor;
+    out_f         = f;
+    return is_normal_f32(inv) && is_normal_f32(divisor) && is_normal_f32(f);
+}
+
+__device__ __forceinline__ bool try_hoist_down_scale(float inv, float cval, float divisor,
+                                                     float& out_f) {
+    if (cval == 0.0f) {
+        out_f = 0.0f;
+        return is_normal_f32(inv) && is_normal_f32(divisor);
+    }
+    const float prod = inv * cval;
+    const float f    = prod / divisor;
+    out_f            = f;
+    return is_normal_f32(inv) && is_normal_f32(cval) && is_normal_f32(divisor) &&
+           is_normal_f32(prod) && is_normal_f32(f);
+}
+
 __device__ __forceinline__ float scale_by_divisor(float val, float inv_scale, float divisor) {
-    const float f = inv_scale / divisor;
-    if (__builtin_expect(isfinite(f) && f != 0.0f, true)) return val * f;
+    float f;
+    if (__builtin_expect(try_hoist_div_scale(inv_scale, divisor, f), true)) return val * f;
     return static_cast<float>((static_cast<double>(val) * static_cast<double>(inv_scale)) /
                               static_cast<double>(divisor));
 }
 
 __device__ __forceinline__ float scale_down_val(float val, float inv_scale, float divisor,
                                                 float coeff) {
-    const float f = (inv_scale * coeff) / divisor;
-    if (__builtin_expect(isfinite(f) && f != 0.0f, true)) return val * f;
+    float f;
+    if (__builtin_expect(try_hoist_down_scale(inv_scale, coeff, divisor, f), true)) return val * f;
     return static_cast<float>(
         (static_cast<double>(val) * static_cast<double>(inv_scale) * static_cast<double>(coeff)) /
         static_cast<double>(divisor));
@@ -849,9 +874,9 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
                 const float4 u1    = *reinterpret_cast<const float4*>(col_s + 68);
                 const float inv    = s_inv_scale[col];
                 const float div    = weight.divisor;
-                const float f      = inv / div;
+                float f;
                 float4 o0, o1;
-                if (__builtin_expect(isfinite(f) && f != 0.0f, true)) {
+                if (__builtin_expect(try_hoist_div_scale(inv, div, f), true)) {
                     o0 = make_float4(common::silu(g0.x * f) * (u0.x * f),
                                      common::silu(g0.y * f) * (u0.y * f),
                                      common::silu(g0.z * f) * (u0.z * f),
@@ -940,9 +965,9 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
                 s_tokens[tid]    = assign / K;
                 const float inv  = inverse_pow2(prod_scale[packed]);
                 const float cval = coefficients[assign];
-                const float f    = (inv * cval) / weight.divisor;
+                float f;
                 std::uint8_t fb  = prod_fallback[packed] ? 1u : 0u;
-                if (!isfinite(f) || (f == 0.0f && cval != 0.0f)) fb |= 2u;
+                if (!try_hoist_down_scale(inv, cval, weight.divisor, f)) fb |= 2u;
                 s_coeff[tid]     = cval;
                 s_inv_scale[tid] = inv;
                 s_scale[tid]     = f;
@@ -1154,8 +1179,8 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
             smem.s_inv_scale[tid] = inv;
             if constexpr (!GateUp) {
                 const float cval = coefficients[assign];
-                const float f    = (inv * cval) / weight.divisor;
-                if (!isfinite(f) || (f == 0.0f && cval != 0.0f)) fb |= 2u;
+                float f;
+                if (!try_hoist_down_scale(inv, cval, weight.divisor, f)) fb |= 2u;
                 smem.s_coeff[tid] = cval;
                 smem.s_scale[tid] = f;
             }
@@ -1173,27 +1198,87 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
     }
     __syncthreads(); // #0: metadata ready
 
+    // Role-split consumer/producer setup with unconditional CTA barriers (CUDA §10.6 compliant).
+    const int wm  = warp & 1;
+    const int wn  = (warp >> 1) & 1;
+    const int qp  = (lane >> 2) & 3;
+    const int hi  = (lane >> 4) & 1;
+    const int pos = (lane & 3) + 4 * hi;
+    const int qm  = qp & 1;
+    const int qn  = qp >> 1;
+    const int nin = (warp < 4) ? min(4, max(0, (count - wn * 64 + 15) >> 4)) : 0;
+
+    auto stage_pair = [&](int s0, int p_base) {
+        const int ts     = tid - 128; // 0..127
+        const int w_row0 = ts >> 1;   // 0..63
+        const int w_row1 = w_row0 + 64;
+        const int w_half = ts & 1;    // 0: step s0 (bytes 0..15), 1: step s0+1 (bytes 16..31)
+
+        const int gw0           = GateUp ? (row_tile * 64 + w_row0) : (row_tile * kBM + w_row0);
+        const int gw1           = GateUp ? (row_tile * 64 + w_row0 + I) : (row_tile * kBM + w_row1);
+        const auto* w_code_row0 = weight.codes + std::int64_t(gw0) * (kK / 2);
+        const auto* w_code_row1 = weight.codes + std::int64_t(gw1) * (kK / 2);
+
+        const int g0            = s0 * 2 + w_half * 2;
+        const uint4 rw0         = __ldg(reinterpret_cast<const uint4*>(w_code_row0 + g0 * 8));
+        const std::uint16_t rs0 = __ldg(reinterpret_cast<const std::uint16_t*>(
+            weight.scales + common::nvfp4_scale_byte_offset(gw0, g0, kK)));
+        const uint4 rw1         = __ldg(reinterpret_cast<const uint4*>(w_code_row1 + g0 * 8));
+        const std::uint16_t rs1 = __ldg(reinterpret_cast<const std::uint16_t*>(
+            weight.scales + common::nvfp4_scale_byte_offset(gw1, g0, kK)));
+
+        const int x_t0     = ts >> 3;   // 0..15
+        const int x_k8     = ts & 7;    // 0..7 -> 128B full cache line per token
+        const int x_sub    = x_k8 >> 2; // 0: step s0, 1: step s0+1
+        const int x_lc     = x_k8 & 3;  // 0..3 (8-K slice)
+        const auto* act_u4 = reinterpret_cast<const uint4*>(act_fp16);
+        const int x_step   = s0 * 4 + x_k8;
+
+        uint4 xb[8];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col   = x_t0 + 16 * j;
+            const bool live = (col < count) && !(smem.s_fb[col] & 1u);
+            if (live) {
+                const int idx = GateUp ? smem.s_tokens[col] : smem.s_packed[col];
+                xb[j]         = __ldg(act_u4 + std::int64_t(idx) * a_stride + x_step);
+            } else {
+                xb[j] = make_uint4(0u, 0u, 0u, 0u);
+            }
+        }
+
+        uint4* a_dst0 = smem.ring.As + v100_moe_w_row(w_row0);
+        uint4* a_dst1 = a_dst0 + 64;
+        decode_nvfp4_k32_to_ring(a_dst0 + (p_base + w_half) * kABuf, kALd, rw0, rs0);
+        decode_nvfp4_k32_to_ring(a_dst1 + (p_base + w_half) * kABuf, kALd, rw1, rs1);
+
+        uint4* b_dst = smem.ring.Bs + x_lc * kBLd + v100_moe_w_row(x_t0) + (p_base + x_sub) * kBBuf;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) b_dst[16 * j] = xb[j];
+    };
+
+    float acc[4][4][8];
     if (warp < 4) {
-        // ---------------- HMMA consumer role (warps 0..3, 1 per Volta SM sub-core) ----------------
-        const int wm  = warp & 1;
-        const int wn  = warp >> 1;
-        const int qp  = (lane >> 2) & 3;
-        const int hi  = (lane >> 4) & 1;
-        const int pos = (lane & 3) + 4 * hi;
-        const int qm  = qp & 1;
-        const int qn  = qp >> 1;
+#pragma unroll
+        for (int im = 0; im < 4; ++im) {
+#pragma unroll
+            for (int in = 0; in < 4; ++in) {
+#pragma unroll
+                for (int e = 0; e < 8; ++e) acc[im][in][e] = 0.0f;
+            }
+        }
+    } else {
+        stage_pair(0, 0);
+    }
+    __syncthreads(); // #1: buffers 0 & 1 ready (unconditional CTA barrier)
 
-        const uint4* a0 = smem.ring.As + v100_moe_w_row(wm * 64 + qm * 8 + pos);
-        const uint4* b0 = smem.ring.Bs + v100_moe_w_row(wn * 64 + qn * 8 + pos);
-        const int nin   = min(4, max(0, (count - wn * 64 + 15) >> 4));
-
-        float acc[4][4][8]{};
-        __syncthreads(); // #1: wait for buffers 0 & 1
-
-        if (nin == 4) {
 #pragma unroll 1
-            for (int pair = 0; pair < kPairs; ++pair) {
-                const int c_base = (pair & 1) * 2;
+    for (int pair = 0; pair < kPairs; ++pair) {
+        if (warp < 4) {
+            const uint4* a0  = smem.ring.As + v100_moe_w_row(wm * 64 + qm * 8 + pos);
+            const uint4* b0  = smem.ring.Bs + v100_moe_w_row(wn * 64 + qn * 8 + pos);
+            const int c_base = (pair & 1) * 2;
+            if (nin == 4) {
                 const uint4* a_p0 = a0 + c_base * kABuf;
                 const uint4* b_p0 = b0 + c_base * kBBuf;
                 const uint4* a_p1 = a_p0 + kABuf;
@@ -1235,12 +1320,7 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
                         }
                     }
                 }
-                __syncthreads();
-            }
-        } else if (nin > 0) {
-#pragma unroll 1
-            for (int pair = 0; pair < kPairs; ++pair) {
-                const int c_base = (pair & 1) * 2;
+            } else if (nin > 0) {
 #pragma unroll
                 for (int sub = 0; sub < 2; ++sub) {
                     const uint4* a = a0 + (c_base + sub) * kABuf;
@@ -1275,13 +1355,14 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
                         }
                     }
                 }
-                __syncthreads();
             }
-        } else {
-#pragma unroll 1
-            for (int pair = 0; pair < kPairs; ++pair) __syncthreads();
+        } else if (pair + 1 < kPairs) {
+            stage_pair((pair + 1) * 2, ((pair & 1) ^ 1) * 2);
         }
+        __syncthreads(); // #2: single unconditional CTA barrier per K-pair
+    }
 
+    if (warp < 4) {
         const int row_a = (lane & 1) | (4 * hi);
         const int col_a = 2 * ((lane >> 1) & 1);
 #pragma unroll
@@ -1297,69 +1378,6 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
                     }
                 }
             }
-        }
-    } else {
-        // ---------------- Staging producer role (warps 4..7): 32B-coalesced W + 128B-coalesced X ----------------
-        const int ts     = tid - 128; // 0..127
-        const int w_row0 = ts >> 1;   // 0..63
-        const int w_row1 = w_row0 + 64;
-        const int w_half = ts & 1;    // 0: step s0 (bytes 0..15), 1: step s0+1 (bytes 16..31) -> 32B sector!
-
-        const int gw0 = GateUp ? (row_tile * 64 + w_row0) : (row_tile * kBM + w_row0);
-        const int gw1 = GateUp ? (row_tile * 64 + w_row0 + I) : (row_tile * kBM + w_row1);
-        const auto* w_code_row0 = weight.codes + std::int64_t(gw0) * (kK / 2);
-        const auto* w_code_row1 = weight.codes + std::int64_t(gw1) * (kK / 2);
-
-        const int x_t0     = ts >> 3;     // 0..15
-        const int x_k8     = ts & 7;      // 0..7 -> 8 adjacent threads = 128B full cache line per token!
-        const int x_sub    = x_k8 >> 2;   // 0: step s0, 1: step s0+1
-        const int x_lc     = x_k8 & 3;    // 0..3 (8-K slice)
-        const auto* act_u4 = reinterpret_cast<const uint4*>(act_fp16);
-
-        const uint4* xq[8];
-        bool xlive[8];
-#pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            const int col = x_t0 + 16 * j;
-            xlive[j]      = (col < count) && !(smem.s_fb[col] & 1u);
-            const int idx = xlive[j] ? (GateUp ? smem.s_tokens[col] : smem.s_packed[col]) : 0;
-            xq[j]         = act_u4 + std::int64_t(idx) * a_stride + x_k8;
-        }
-
-        uint4* a_dst0 = smem.ring.As + v100_moe_w_row(w_row0);
-        uint4* a_dst1 = a_dst0 + 64;
-        uint4* b_dst0 = smem.ring.Bs + x_lc * kBLd + v100_moe_w_row(x_t0);
-
-        auto stage_pair = [&](int s0, int p_base) {
-            const int g0            = s0 * 2 + w_half * 2;
-            const uint4 rw0         = __ldg(reinterpret_cast<const uint4*>(w_code_row0 + g0 * 8));
-            const std::uint16_t rs0 = __ldg(reinterpret_cast<const std::uint16_t*>(
-                weight.scales + common::nvfp4_scale_byte_offset(gw0, g0, kK)));
-            const uint4 rw1         = __ldg(reinterpret_cast<const uint4*>(w_code_row1 + g0 * 8));
-            const std::uint16_t rs1 = __ldg(reinterpret_cast<const std::uint16_t*>(
-                weight.scales + common::nvfp4_scale_byte_offset(gw1, g0, kK)));
-            uint4 xb[8];
-            const int x_step = s0 * 4;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) {
-                xb[j] = xlive[j] ? __ldg(xq[j] + x_step) : make_uint4(0u, 0u, 0u, 0u);
-            }
-            decode_nvfp4_k32_to_ring(a_dst0 + (p_base + w_half) * kABuf, kALd, rw0, rs0);
-            decode_nvfp4_k32_to_ring(a_dst1 + (p_base + w_half) * kABuf, kALd, rw1, rs1);
-            uint4* b_dst = b_dst0 + (p_base + x_sub) * kBBuf;
-#pragma unroll
-            for (int j = 0; j < 8; ++j) b_dst[16 * j] = xb[j];
-        };
-
-        stage_pair(0, 0);
-        __syncthreads(); // #1: buffers 0 & 1 ready
-
-#pragma unroll 1
-        for (int pair = 0; pair < kPairs; ++pair) {
-            if (pair + 1 < kPairs) {
-                stage_pair((pair + 1) * 2, ((pair & 1) ^ 1) * 2);
-            }
-            __syncthreads();
         }
     }
     __syncthreads(); // Cs is complete
@@ -1402,9 +1420,9 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
                 const float4 u1    = *reinterpret_cast<const float4*>(col_s + 68);
                 const float inv    = smem.s_inv_scale[col];
                 const float div    = weight.divisor;
-                const float f      = inv / div;
+                float f;
                 float4 o0, o1;
-                if (__builtin_expect(isfinite(f) && f != 0.0f, true)) {
+                if (__builtin_expect(try_hoist_div_scale(inv, div, f), true)) {
                     o0 = make_float4(common::silu(g0.x * f) * (u0.x * f),
                                      common::silu(g0.y * f) * (u0.y * f),
                                      common::silu(g0.z * f) * (u0.z * f),
@@ -1536,13 +1554,13 @@ __global__ __launch_bounds__(256, 2) void grouped_prefill_bn64_db32_v100(
                 s_tokens[tid]       = tok;
                 s_inv_scale[tid]    = inv;
                 if constexpr (GateUp) {
-                    const float f = inv / weight.divisor;
-                    if (!isfinite(f) || f == 0.0f) fb |= 2u;
+                    float f;
+                    if (!try_hoist_div_scale(inv, weight.divisor, f)) fb |= 2u;
                     s_scale[tid] = f;
                 } else {
                     const float cval = coefficients[assign];
-                    const float f    = (inv * cval) / weight.divisor;
-                    if (!isfinite(f) || (f == 0.0f && cval != 0.0f)) fb |= 2u;
+                    float f;
+                    if (!try_hoist_down_scale(inv, cval, weight.divisor, f)) fb |= 2u;
                     s_coeff[tid] = cval;
                     s_scale[tid] = f;
                 }
@@ -2264,6 +2282,41 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
     }
 }
 
+template <class Kernel>
+void ensure_dynamic_smem(Kernel kernel, int bytes) {
+    cudaFuncAttributes attr{};
+    const cudaError_t qerr = cudaFuncGetAttributes(&attr, kernel);
+    if (qerr != cudaSuccess || attr.maxDynamicSharedSizeBytes < bytes) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                   cudaSharedmemCarveoutMaxShared);
+    }
+}
+
+void ensure_static_smem_carveout() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return;
+    static std::mutex mu;
+    static std::uint64_t configured_mask = 0u;
+    std::lock_guard<std::mutex> lock(mu);
+    const std::uint64_t bit = std::uint64_t(1) << dev;
+    if (configured_mask & bit) return;
+    if (cudaFuncSetAttribute(grouped_gate_up_prefill_bn32_v100,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
+        cudaFuncSetAttribute(grouped_down_prefill_bn32_v100,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
+        cudaFuncSetAttribute(grouped_prefill_bn64_db32_v100<true>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) == cudaSuccess &&
+        cudaFuncSetAttribute(grouped_prefill_bn64_db32_v100<false>,
+                             cudaFuncAttributePreferredSharedMemoryCarveout,
+                             cudaSharedmemCarveoutMaxShared) == cudaSuccess) {
+        configured_mask |= bit;
+    }
+}
+
 void run_shared(const Tensor& x, const ScaledSwiGLUTerm& term, const Storage& s,
                 cudaStream_t stream) {
     Tensor shared_prod = s.shared_product;
@@ -2439,37 +2492,12 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
             input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp32,
             s.product_fp16, prod_max);
     } else {
-        static const bool smem_configured = []() {
-            constexpr int rs_bytes = int(sizeof(MoERs128Storage));
-            (void)cudaFuncSetAttribute(grouped_gate_up_prefill_bn32_v100,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(grouped_down_prefill_bn32_v100,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(grouped_prefill_bn64_db32_v100<true>,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(grouped_prefill_bn64_db32_v100<false>,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize, rs_bytes);
-            (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
-                                       cudaFuncAttributeMaxDynamicSharedMemorySize, rs_bytes);
-            (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
-                                       cudaFuncAttributePreferredSharedMemoryCarveout,
-                                       cudaSharedmemCarveoutMaxShared);
-            return true;
-        }();
-        (void)smem_configured;
+        ensure_static_smem_carveout();
         if (use_split) {
             constexpr int rs_bytes = int(sizeof(MoERs128Storage));
             const int big_blocks   = (assignments / 65) * (I / 64);
             if (big_blocks > 0) {
+                ensure_dynamic_smem(grouped_prefill_rs128_v100<true>, rs_bytes);
                 grouped_prefill_rs128_v100<true><<<big_blocks, 256, rs_bytes, stream>>>(
                     input, nullptr, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g,
                     nullptr, s.product_fp32, nullptr);
@@ -2503,6 +2531,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
         constexpr int rs_bytes = int(sizeof(MoERs128Storage));
         const int big_blocks   = (assignments / 65) * (H / 128);
         if (big_blocks > 0) {
+            ensure_dynamic_smem(grouped_prefill_rs128_v100<false>, rs_bytes);
             grouped_prefill_rs128_v100<false><<<big_blocks, 256, rs_bytes, stream>>>(
                 nullptr, s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback,
                 experts.bank.down, g, coefficients, nullptr, s.experts.routed_sum);
