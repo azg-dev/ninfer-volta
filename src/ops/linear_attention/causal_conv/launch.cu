@@ -83,15 +83,36 @@ void launch_prefill_output(const Tensor& x, const Tensor& weight, const Tensor& 
     const std::int32_t C       = x.ne[0];
     const std::int32_t T       = x.ne[1];
     if (route == CausalConvRoute::PrefillPairs) {
-        const CausalConvContiguousOutput<__nv_bfloat162> out_map{
-            reinterpret_cast<__nv_bfloat162*>(out.data), C / 2};
-        causal_conv1d_prefill_pairs_kernel<decltype(out_map), Indexed>
-            <<<prefill_output_grid_for(C / 2, T, kPairBlock), kPairBlock, 0, stream>>>(
-                static_cast<const __nv_bfloat16*>(x.data),
-                static_cast<const __nv_bfloat16*>(weight.data),
-                static_cast<const __nv_bfloat16*>(conv_state_in.data), out_map, C, T,
-                offsets.source);
-        CUDA_CHECK(cudaGetLastError());
+#if NINFER_TARGET_V100
+        const auto aligned16 = [](const void* p) {
+            return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+        };
+        if (C % 8 == 0 && T >= 16 && out.data != x.data && aligned16(x.data) &&
+            aligned16(weight.data) && aligned16(conv_state_in.data) && aligned16(out.data)) {
+            const CausalConvContiguousOutput<uint4> out_map{reinterpret_cast<uint4*>(out.data),
+                                                            C / 8};
+            const dim3 grid(static_cast<unsigned>(common::div_up(C / 8, kPairBlock)),
+                            static_cast<unsigned>(common::div_up(T, kCausalConvPrefillTokenTile)));
+            causal_conv1d_prefill_vec8_kernel<decltype(out_map), Indexed>
+                <<<grid, kPairBlock, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(x.data),
+                    static_cast<const __nv_bfloat16*>(weight.data),
+                    static_cast<const __nv_bfloat16*>(conv_state_in.data), out_map, C, T,
+                    offsets.source);
+            CUDA_CHECK(cudaGetLastError());
+        } else
+#endif
+        {
+            const CausalConvContiguousOutput<__nv_bfloat162> out_map{
+                reinterpret_cast<__nv_bfloat162*>(out.data), C / 2};
+            causal_conv1d_prefill_pairs_kernel<decltype(out_map), Indexed>
+                <<<prefill_output_grid_for(C / 2, T, kPairBlock), kPairBlock, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(x.data),
+                    static_cast<const __nv_bfloat16*>(weight.data),
+                    static_cast<const __nv_bfloat16*>(conv_state_in.data), out_map, C, T,
+                    offsets.source);
+            CUDA_CHECK(cudaGetLastError());
+        }
     } else {
         const CausalConvContiguousOutput<__nv_bfloat16> out_map{
             static_cast<__nv_bfloat16*>(out.data), C};
@@ -186,6 +207,31 @@ void launch_prefill_split_geometry(const Tensor& x, const Tensor& weight,
         throw std::invalid_argument("causal_conv1d: split geometry does not cover the channels");
     }
 
+#if NINFER_TARGET_V100
+    const auto aligned16 = [](const void* p) {
+        return (reinterpret_cast<std::uintptr_t>(p) & 15u) == 0u;
+    };
+    if constexpr ((Rows0 % 8) == 0 && (Rows1 % 8) == 0 && (Rows2 % 8) == 0) {
+        if (T >= 16 && aligned16(x.data) && aligned16(weight.data) &&
+            aligned16(conv_state_in.data) && aligned16(out0.data) && aligned16(out1.data) &&
+            aligned16(out2.data)) {
+            const CausalConvSplitOutput3<uint4, Rows0 / 8, Rows1 / 8, Rows2 / 8> out_map{
+                reinterpret_cast<uint4*>(out0.data), reinterpret_cast<uint4*>(out1.data),
+                reinterpret_cast<uint4*>(out2.data)};
+            const dim3 grid(static_cast<unsigned>(common::div_up(C / 8, kPairBlock)),
+                            static_cast<unsigned>(common::div_up(T, kCausalConvPrefillTokenTile)));
+            causal_conv1d_prefill_vec8_kernel<decltype(out_map), Indexed>
+                <<<grid, kPairBlock, 0, stream>>>(
+                    static_cast<const __nv_bfloat16*>(x.data),
+                    static_cast<const __nv_bfloat16*>(weight.data),
+                    static_cast<const __nv_bfloat16*>(conv_state_in.data), out_map, C, T,
+                    offsets.source);
+            CUDA_CHECK(cudaGetLastError());
+            launch_causal_conv_state(x, conv_state_in, conv_state_out, stream, offsets);
+            return;
+        }
+    }
+#endif
     const CausalConvSplitOutput3<__nv_bfloat162, Rows0 / 2, Rows1 / 2, Rows2 / 2> out_map{
         reinterpret_cast<__nv_bfloat162*>(out0.data), reinterpret_cast<__nv_bfloat162*>(out1.data),
         reinterpret_cast<__nv_bfloat162*>(out2.data)};

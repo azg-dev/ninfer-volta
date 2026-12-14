@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ops/common/numeric/convert.cuh"
 #include "ops/linear_attention/kernels/causal_conv.cuh"
 
 namespace ninfer::ops::detail {
@@ -69,7 +70,77 @@ causal_conv1d_prefill_pairs_kernel(const __nv_bfloat16* x, const __nv_bfloat16* 
     causal_conv1d_acc_pair(weight2[C2 + p], x1, acc0, acc1);
     causal_conv1d_acc_pair(weight2[2 * C2 + p], x2v, acc0, acc1);
     causal_conv1d_acc_pair(weight2[3 * C2 + p], x3, acc0, acc1);
-    *out.column(p).at(t) = __floats2bfloat162_rn(common::silu(acc0), common::silu(acc1));
+    *out.column(p).at(t) = common::bf16x2_rn(common::silu(acc0), common::silu(acc1));
+}
+
+// Sliding-window 8-BF16 (16-byte) prefill kernel: each thread owns 8 channels across
+// kCausalConvPrefillTokenTile consecutive tokens, loading the 4 conv weights once per tile and
+// reading x once per token instead of 4x (75% less HBM read traffic, 4x wider 16B loads/stores).
+inline constexpr int kCausalConvPrefillTokenTile = 64;
+
+template <class Output, bool Indexed = false>
+__global__ void __launch_bounds__(256, 2)
+causal_conv1d_prefill_vec8_kernel(const __nv_bfloat16* __restrict__ x,
+                                  const __nv_bfloat16* __restrict__ weight,
+                                  const __nv_bfloat16* __restrict__ conv_state, Output out,
+                                  std::int32_t C, std::int32_t T,
+                                  const std::int64_t* source_offset = nullptr) {
+    conv_state             = conv_history<Indexed>(conv_state, source_offset);
+    const std::int64_t C8  = static_cast<std::int64_t>(C >> 3);
+    const std::int64_t vec = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::int32_t t0  = static_cast<std::int32_t>(blockIdx.y) * kCausalConvPrefillTokenTile;
+    if (vec >= C8 || t0 >= T) { return; }
+
+    const auto* x8     = reinterpret_cast<const uint4*>(x);
+    const auto* w8     = reinterpret_cast<const uint4*>(weight);
+    const auto* state8 = reinterpret_cast<const uint4*>(conv_state);
+
+    const uint4 w0 = __ldg(w8 + vec);
+    const uint4 w1 = __ldg(w8 + C8 + vec);
+    const uint4 w2 = __ldg(w8 + 2 * C8 + vec);
+    const uint4 w3 = __ldg(w8 + 3 * C8 + vec);
+
+    auto load_x = [&](std::int32_t pos) -> uint4 {
+        if (pos >= 0) { return __ldg(x8 + static_cast<std::int64_t>(pos) * C8 + vec); }
+        return __ldg(state8 + static_cast<std::int64_t>(pos + 3) * C8 + vec);
+    };
+
+    uint4 x0 = load_x(t0 - 3);
+    uint4 x1 = load_x(t0 - 2);
+    uint4 x2 = load_x(t0 - 1);
+
+    const auto col        = out.column(vec);
+    const std::int32_t te = min(T, t0 + kCausalConvPrefillTokenTile);
+#pragma unroll 1
+    for (std::int32_t t = t0; t < te; ++t) {
+        const uint4 x3             = __ldg(x8 + static_cast<std::int64_t>(t) * C8 + vec);
+        const std::uint32_t w0b[4] = {w0.x, w0.y, w0.z, w0.w};
+        const std::uint32_t w1b[4] = {w1.x, w1.y, w1.z, w1.w};
+        const std::uint32_t w2b[4] = {w2.x, w2.y, w2.z, w2.w};
+        const std::uint32_t w3b[4] = {w3.x, w3.y, w3.z, w3.w};
+        const std::uint32_t x0b[4] = {x0.x, x0.y, x0.z, x0.w};
+        const std::uint32_t x1b[4] = {x1.x, x1.y, x1.z, x1.w};
+        const std::uint32_t x2b[4] = {x2.x, x2.y, x2.z, x2.w};
+        const std::uint32_t x3b[4] = {x3.x, x3.y, x3.z, x3.w};
+        uint4 out_v;
+        auto* out_p = reinterpret_cast<__nv_bfloat162*>(&out_v);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            float acc0 = __uint_as_float(w0b[i] << 16) * __uint_as_float(x0b[i] << 16);
+            acc0       = fmaf(__uint_as_float(w1b[i] << 16), __uint_as_float(x1b[i] << 16), acc0);
+            acc0       = fmaf(__uint_as_float(w2b[i] << 16), __uint_as_float(x2b[i] << 16), acc0);
+            acc0       = fmaf(__uint_as_float(w3b[i] << 16), __uint_as_float(x3b[i] << 16), acc0);
+            float acc1 = __uint_as_float(w0b[i] & 0xFFFF0000U) * __uint_as_float(x0b[i] & 0xFFFF0000U);
+            acc1 = fmaf(__uint_as_float(w1b[i] & 0xFFFF0000U), __uint_as_float(x1b[i] & 0xFFFF0000U), acc1);
+            acc1 = fmaf(__uint_as_float(w2b[i] & 0xFFFF0000U), __uint_as_float(x2b[i] & 0xFFFF0000U), acc1);
+            acc1 = fmaf(__uint_as_float(w3b[i] & 0xFFFF0000U), __uint_as_float(x3b[i] & 0xFFFF0000U), acc1);
+            out_p[i] = common::bf16x2_rn(common::silu(acc0), common::silu(acc1));
+        }
+        *col.at(t) = out_v;
+        x0 = x1;
+        x1 = x2;
+        x2 = x3;
+    }
 }
 
 // Writes the trailing width-3 conv window after consuming the T input columns.
