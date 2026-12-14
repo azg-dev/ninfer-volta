@@ -224,7 +224,16 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
                         const float xm    = __uint_as_float(s_x_max_u[local_t] << 16);
                         const float wm    = __uint_as_float(s_w_max_u[w_slot] << 16);
                         const float bound = 2.0f * (s_dx_l1[local_t] * wm + xm * s_dw_l1[w_slot]);
-                        if (!isfinite(bound) || bound > 1e-6f * fabsf(val)) need_fb = true;
+                        float tol;
+                        if (warp_m == 0) {
+                            const float shifted = val + dt_bias[head];
+                            // |d/dx ln(softplus(x))| <= 1 / max(1, x) for all real x.
+                            tol = isfinite(shifted) ? (1e-6f * fmaxf(1.0f, shifted)) : -1.0f;
+                        } else {
+                            // |d/dx ln(sigmoid(x))| <= 1 and |d/dx sigmoid(x)| <= 0.25.
+                            tol = 1e-6f;
+                        }
+                        if (!isfinite(bound) || bound > tol) need_fb = true;
                     }
                     if (need_fb) {
                         val = dot_bf16_k2048_fp32(

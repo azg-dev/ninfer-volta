@@ -8,6 +8,10 @@
 #include <stdexcept>
 #include <string>
 
+namespace ninfer {
+void register_device_teardown_callback(void (*fn)(int device_id)) noexcept;
+} // namespace ninfer
+
 namespace ninfer::ops::detail {
 
 template <class Operands>
@@ -311,7 +315,32 @@ inline VoltaDeviceCublasSlot& volta_cublas_slot(int dev) {
     return slots[dev];
 }
 
+inline void volta_release_cublas_impl(int dev) {
+    if (dev < 0 || dev >= 16) return;
+    auto& slot = volta_cublas_slot(dev);
+    std::lock_guard<std::mutex> lock(slot.mu);
+    if (slot.handle) {
+        int prev            = -1;
+        const bool had_prev = (cudaGetDevice(&prev) == cudaSuccess);
+        if (!had_prev || prev != dev) {
+            if (cudaSetDevice(dev) != cudaSuccess) return;
+        }
+        (void)cudaDeviceSynchronize();
+        (void)cublasDestroy(slot.handle);
+        slot.handle = nullptr;
+        if (had_prev && prev != dev) (void)cudaSetDevice(prev);
+    }
+}
+
+inline void volta_register_cublas_teardown_once() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        ::ninfer::register_device_teardown_callback(&volta_release_cublas_impl);
+    });
+}
+
 inline bool volta_ensure_cublas_locked(VoltaDeviceCublasSlot& slot, cudaStream_t stream) {
+    volta_register_cublas_teardown_once();
     if (!slot.handle) {
         if (cublasCreate(&slot.handle) != CUBLAS_STATUS_SUCCESS) {
             slot.handle = nullptr;
@@ -337,16 +366,6 @@ inline bool volta_ensure_cublas_locked(VoltaDeviceCublasSlot& slot, cudaStream_t
         }
     }
     return true;
-}
-
-inline void volta_release_cublas_impl(int dev) {
-    if (dev < 0 || dev >= 16) return;
-    auto& slot = volta_cublas_slot(dev);
-    std::lock_guard<std::mutex> lock(slot.mu);
-    if (slot.handle) {
-        (void)cublasDestroy(slot.handle);
-        slot.handle = nullptr;
-    }
 }
 
 inline bool volta_cublas_prepare_impl(cudaStream_t stream) {

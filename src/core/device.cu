@@ -1,7 +1,9 @@
 #include "core/device.h"
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -56,7 +58,58 @@ void destroy_event(cudaEvent_t& event) noexcept {
     }
 }
 
+using DeviceTeardownFn = void (*)(int);
+
+struct DeviceLifecycleRegistry {
+    static constexpr int kMaxDevices   = 16;
+    static constexpr int kMaxCallbacks = 16;
+    std::mutex mu;
+    std::array<int, kMaxDevices> live_counts{};
+    std::array<DeviceTeardownFn, kMaxCallbacks> callbacks{};
+    int callback_count = 0;
+};
+
+DeviceLifecycleRegistry& device_lifecycle_registry() noexcept {
+    static DeviceLifecycleRegistry registry;
+    return registry;
+}
+
+void acquire_device_lifecycle(int device_id) noexcept {
+    if (device_id < 0 || device_id >= DeviceLifecycleRegistry::kMaxDevices) return;
+    auto& reg = device_lifecycle_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    ++reg.live_counts[device_id];
+}
+
+void release_device_lifecycle(int device_id) noexcept {
+    if (device_id < 0 || device_id >= DeviceLifecycleRegistry::kMaxDevices) return;
+    std::array<DeviceTeardownFn, DeviceLifecycleRegistry::kMaxCallbacks> snapshot{};
+    int count = 0;
+    {
+        auto& reg = device_lifecycle_registry();
+        std::lock_guard<std::mutex> lock(reg.mu);
+        if (reg.live_counts[device_id] <= 0) return;
+        --reg.live_counts[device_id];
+        if (reg.live_counts[device_id] != 0) return;
+        count = reg.callback_count;
+        for (int i = 0; i < count; ++i) snapshot[i] = reg.callbacks[i];
+    }
+    for (int i = 0; i < count; ++i) snapshot[i](device_id);
+}
+
 } // namespace
+
+void register_device_teardown_callback(void (*fn)(int device_id)) noexcept {
+    if (fn == nullptr) return;
+    auto& reg = device_lifecycle_registry();
+    std::lock_guard<std::mutex> lock(reg.mu);
+    for (int i = 0; i < reg.callback_count; ++i) {
+        if (reg.callbacks[i] == fn) return;
+    }
+    if (reg.callback_count < DeviceLifecycleRegistry::kMaxCallbacks) {
+        reg.callbacks[reg.callback_count++] = fn;
+    }
+}
 
 DeviceAllocationError::DeviceAllocationError(const char* operation, std::size_t requested_bytes)
     : std::runtime_error(std::string(operation) + ": insufficient Device memory"),
@@ -108,12 +161,17 @@ DeviceContext::DeviceContext(int device_id) : device_(Device::cuda(device_id)) {
 
     stream_          = compute;
     transfer_stream_ = load;
+    acquire_device_lifecycle(device_id);
 }
 
 DeviceContext::~DeviceContext() {
-    if (stream_ != nullptr || transfer_stream_ != nullptr) { bind_to_current_thread_noexcept(); }
-    destroy_stream(transfer_stream_);
-    destroy_stream(stream_);
+    if (stream_ != nullptr || transfer_stream_ != nullptr) {
+        bind_to_current_thread_noexcept();
+        const int dev = device_.index();
+        destroy_stream(transfer_stream_);
+        destroy_stream(stream_);
+        release_device_lifecycle(dev);
+    }
 }
 
 DeviceContext::DeviceContext(DeviceContext&& other) noexcept
@@ -126,9 +184,13 @@ DeviceContext::DeviceContext(DeviceContext&& other) noexcept
 DeviceContext& DeviceContext::operator=(DeviceContext&& other) noexcept {
     if (this == &other) { return *this; }
 
-    if (stream_ != nullptr || transfer_stream_ != nullptr) { bind_to_current_thread_noexcept(); }
-    destroy_stream(transfer_stream_);
-    destroy_stream(stream_);
+    if (stream_ != nullptr || transfer_stream_ != nullptr) {
+        bind_to_current_thread_noexcept();
+        const int dev = device_.index();
+        destroy_stream(transfer_stream_);
+        destroy_stream(stream_);
+        release_device_lifecycle(dev);
+    }
 
     device_          = other.device_;
     props_           = other.props_;

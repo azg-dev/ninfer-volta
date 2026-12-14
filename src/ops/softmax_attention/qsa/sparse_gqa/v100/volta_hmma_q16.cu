@@ -568,18 +568,18 @@ __device__ __forceinline__ __half encode_vs_h16(std::uint8_t code, bool ok, int 
 __device__ __forceinline__ void add_pv_fp32_block(float (&ob)[8], float pk0, float pk1,
                                                   const std::uint8_t* vk, int d0, float m0,
                                                   float m1, float m2) {
-    const float v0x = decode_e4m3_f32_scaled256(vk[d0 + 0]);
-    const float v0y = decode_e4m3_f32_scaled256(vk[d0 + 1]);
-    const float v4x = decode_e4m3_f32_scaled256(vk[d0 + 4]);
-    const float v4y = decode_e4m3_f32_scaled256(vk[d0 + 5]);
-    ob[0] += (((pk0 * v0x) * m0) * m1) * m2;
-    ob[1] += (((pk0 * v0y) * m0) * m1) * m2;
-    ob[4] += (((pk0 * v4x) * m0) * m1) * m2;
-    ob[5] += (((pk0 * v4y) * m0) * m1) * m2;
-    ob[2] += (((pk1 * v0x) * m0) * m1) * m2;
-    ob[3] += (((pk1 * v0y) * m0) * m1) * m2;
-    ob[6] += (((pk1 * v4x) * m0) * m1) * m2;
-    ob[7] += (((pk1 * v4y) * m0) * m1) * m2;
+    const float v0x = decode_e4m3_f32_scaled256(vk[d0 + 0]) * m0;
+    const float v0y = decode_e4m3_f32_scaled256(vk[d0 + 1]) * m0;
+    const float v4x = decode_e4m3_f32_scaled256(vk[d0 + 4]) * m0;
+    const float v4y = decode_e4m3_f32_scaled256(vk[d0 + 5]) * m0;
+    ob[0] += ((pk0 * v0x) * m1) * m2;
+    ob[1] += ((pk0 * v0y) * m1) * m2;
+    ob[4] += ((pk0 * v4x) * m1) * m2;
+    ob[5] += ((pk0 * v4y) * m1) * m2;
+    ob[2] += ((pk1 * v0x) * m1) * m2;
+    ob[3] += ((pk1 * v0y) * m1) * m2;
+    ob[6] += ((pk1 * v4x) * m1) * m2;
+    ob[7] += ((pk1 * v4y) * m1) * m2;
 }
 
 // One CTA (128 threads = 4 warps) per 4-query sub-tile:
@@ -731,12 +731,13 @@ struct VoltaQuadStorage {
     alignas(16) std::uint8_t bufK[N * KvLd];           //  4,352 B
     alignas(16) std::uint8_t bufV[N * KvLd];           //  4,352 B
     alignas(16) unsigned sp16[Warps * 8 * 8];          //  1,024 B
+    alignas(16) float sp32[Warps * 8 * 16];            //  2,048 B (full-precision P for FP32 PV)
     alignas(16) float ks[N][2];                        //    128 B
     alignas(16) __half vs_h16[2][2][N];                //    128 B ([buf][group][key] pre-scaled FP16)
     alignas(16) std::uint8_t vs_raw[2][2][N];          //     64 B ([buf][group][key] raw UE8M0)
     alignas(16) std::uint8_t ks_code[N][2];            //     32 B (raw UE8M0 for code >= 247 path)
     alignas(16) int u_tile[2][2];                      //     16 B ([buf][group] tile exponent)
-    alignas(16) std::uint8_t vs_wide[2][2];            //      4 B (1 if V spread > 16 or NaN)
+    alignas(16) std::uint8_t vs_spread[2][2];          //      4 B (max_vs - min_vs, or 255 on NaN)
     alignas(16) unsigned ks_high;                      //      4 B (1 if any K scale code >= 247)
     alignas(16) std::int64_t addr_k[N / 4];            //     32 B
     alignas(16) std::int64_t addr_v[N / 4];            //     32 B
@@ -790,20 +791,20 @@ __device__ __forceinline__ void store_quad_direct(
             sparse_gqa_store(a, q, h1, d4, acc[b][6] * s1, acc[b][7] * s1);
         }
     } else {
-        float um0, um1;
-        split_pow2_2(unscale_exp, um0, um1);
+        const int s0_exp = unscale_exp / 2;
+        const int s1_exp = unscale_exp - s0_exp;
+        const float um0  = __uint_as_float(unsigned(s0_exp + 127) << 23);
+        const float um1  = __uint_as_float(unsigned(s1_exp + 127) << 23);
+        const float f0   = inv0 * um0;
+        const float f1   = inv1 * um0;
 #pragma unroll
         for (int b = 0; b < 8; ++b) {
             const int d0 = c0 + (b ^ k_half) * 8;
             const int d4 = d0 + 4;
-            sparse_gqa_store(a, q, h0, d0, ((acc[b][0] * inv0) * um0) * um1,
-                             ((acc[b][1] * inv0) * um0) * um1);
-            sparse_gqa_store(a, q, h0, d4, ((acc[b][4] * inv0) * um0) * um1,
-                             ((acc[b][5] * inv0) * um0) * um1);
-            sparse_gqa_store(a, q, h1, d0, ((acc[b][2] * inv1) * um0) * um1,
-                             ((acc[b][3] * inv1) * um0) * um1);
-            sparse_gqa_store(a, q, h1, d4, ((acc[b][6] * inv1) * um0) * um1,
-                             ((acc[b][7] * inv1) * um0) * um1);
+            sparse_gqa_store(a, q, h0, d0, (acc[b][0] * f0) * um1, (acc[b][1] * f0) * um1);
+            sparse_gqa_store(a, q, h0, d4, (acc[b][4] * f0) * um1, (acc[b][5] * f0) * um1);
+            sparse_gqa_store(a, q, h1, d0, (acc[b][2] * f1) * um1, (acc[b][3] * f1) * um1);
+            sparse_gqa_store(a, q, h1, d4, (acc[b][6] * f1) * um1, (acc[b][7] * f1) * um1);
         }
     }
 }
@@ -1070,19 +1071,19 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 (ok && ks1 <= 246u) ? __uint_as_float(unsigned(int(ks1) + 8) << 23) : 0.0f;
             if (lane == 0) s.ks_high = (k_hi != 0u) ? 1u : 0u;
         } else {
-            const int u0         = mv0 >= 0 ? (129 - mv0) : kKeepExponent;
-            const int u1         = mv1 >= 0 ? (129 - mv1) : kKeepExponent;
-            const bool wide0     = (nan0 != 0u) || (mv0 >= 0 && (mv0 - minv0) > 22);
-            const bool wide1     = (nan1 != 0u) || (mv1 >= 0 && (mv1 - minv1) > 22);
-            s.vs_raw[ns][0][sr]  = ok ? vs0 : 0u;
-            s.vs_raw[ns][1][sr]  = ok ? vs1 : 0u;
-            s.vs_h16[ns][0][sr]  = encode_vs_h16(vs0, ok, mv0 >= 0 ? u0 : 0);
-            s.vs_h16[ns][1][sr]  = encode_vs_h16(vs1, ok, mv1 >= 0 ? u1 : 0);
+            const int u0               = mv0 >= 0 ? (131 - mv0) : kKeepExponent;
+            const int u1               = mv1 >= 0 ? (131 - mv1) : kKeepExponent;
+            const std::uint8_t sp0     = (nan0 != 0u) ? 255u : (mv0 >= 0 ? std::uint8_t(mv0 - minv0) : 0u);
+            const std::uint8_t sp1     = (nan1 != 0u) ? 255u : (mv1 >= 0 ? std::uint8_t(mv1 - minv1) : 0u);
+            s.vs_raw[ns][0][sr]        = ok ? vs0 : 0u;
+            s.vs_raw[ns][1][sr]        = ok ? vs1 : 0u;
+            s.vs_h16[ns][0][sr]        = encode_vs_h16(vs0, ok, mv0 >= 0 ? u0 : 0);
+            s.vs_h16[ns][1][sr]        = encode_vs_h16(vs1, ok, mv1 >= 0 ? u1 : 0);
             if (lane == 16) {
-                s.u_tile[ns][0]  = u0;
-                s.u_tile[ns][1]  = u1;
-                s.vs_wide[ns][0] = wide0 ? 1u : 0u;
-                s.vs_wide[ns][1] = wide1 ? 1u : 0u;
+                s.u_tile[ns][0]    = u0;
+                s.u_tile[ns][1]    = u1;
+                s.vs_spread[ns][0] = sp0;
+                s.vs_spread[ns][1] = sp1;
             }
         }
     };
@@ -1126,6 +1127,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
             const bool active_tile = live && (cur_valid != 0u);
             float al_a = 1.0f, al_b = 1.0f;
             bool tile_has_prob = true;
+            unsigned p_nz_mask = 0u;
 
             if (active_tile) {
                 // QK: k_half = 0 computes dims 0..127 (group 0), k_half = 1 computes 128..255 (group 1).
@@ -1212,7 +1214,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 float bm          = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
                 bm                = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
                 bm                = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 4));
-                const float my_al = state_my.update<false>(bm, scale);
+                const float my_al = state_my.update<true>(bm, scale);
                 const float p0    = state_my.probability(s0, scale);
                 const float p1    = state_my.probability(s1, scale);
                 const float p2    = state_my.probability(s2, scale);
@@ -1231,6 +1233,32 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 unsigned* sp_warp                 = s.sp16 + warp * 64;
                 sp_warp[sm_row * 8 + sm_h2_0]     = common::pack_f16x2(p0, p1);
                 sp_warp[sm_row * 8 + sm_h2_0 + 2] = common::pack_f16x2(p2, p3);
+
+                // Sound superset of (tile_wide || use_fp32_pv): skip sp32 stores & p_nz shuffles on fast path.
+                const int cur_sp  = int(s.vs_spread[t & 1][k_half]);
+                const int cur_usl = s.u_tile[t & 1][k_half];
+                const int cur_du =
+                    (!first_active && cur_usl != kKeepExponent) ? (cur_usl - u_cur) : 0;
+                const bool may_fp32 =
+                    __any_sync(0xffffffffu, cur_sp > 9 || cur_du < -3 || cur_du > 3 ||
+                                                (!first_active && u_cur < 0)) != 0;
+                if (__builtin_expect(may_fp32, false)) {
+                    unsigned my_pnz = (!(p0 == 0.0f) ? (1u << sm_k0) : 0u) |
+                                      (!(p1 == 0.0f) ? (2u << sm_k0) : 0u) |
+                                      (!(p2 == 0.0f) ? (16u << sm_k0) : 0u) |
+                                      (!(p3 == 0.0f) ? (32u << sm_k0) : 0u);
+                    my_pnz |= __shfl_xor_sync(0xffffffffu, my_pnz, 1);
+                    my_pnz |= __shfl_xor_sync(0xffffffffu, my_pnz, 2);
+                    my_pnz |= __shfl_xor_sync(0xffffffffu, my_pnz, 4);
+                    my_pnz |= __shfl_xor_sync(0xffffffffu, my_pnz, 8);
+                    my_pnz |= __shfl_xor_sync(0xffffffffu, my_pnz, 16);
+                    p_nz_mask                          = my_pnz;
+                    float* sp32_warp                   = s.sp32 + warp * 128;
+                    sp32_warp[sm_row * 16 + sm_k0]     = p0;
+                    sp32_warp[sm_row * 16 + sm_k0 + 1] = p1;
+                    sp32_warp[sm_row * 16 + sm_k0 + 4] = p2;
+                    sp32_warp[sm_row * 16 + sm_k0 + 5] = p3;
+                }
             }
 
             // Issue next tile's HBM prefetch so it overlaps with PV HMMA below.
@@ -1243,17 +1271,25 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
             __syncthreads(); // #1: bufV ready for PV; bufK/ks/addr_* done for QK & prefetch.
 
             if (active_tile) {
-                const bool tile_wide = (s.vs_wide[t & 1][k_half] != 0u);
+                const int tile_spread = int(s.vs_spread[t & 1][k_half]);
+                const bool tile_wide  = (tile_spread > 12);
+                int my_max            = -1;
                 int u_tile;
                 if (__builtin_expect(!tile_wide, true)) {
                     const int u_slot = s.u_tile[t & 1][k_half];
-                    u_tile           = (u_slot == kKeepExponent) ? u_cur : u_slot;
+                    if (u_slot == kKeepExponent) {
+                        u_tile = u_cur;
+                    } else {
+                        u_tile = u_slot;
+                        my_max = 131 - u_slot;
+                    }
                 } else {
-                    int my_max = -1;
+                    const unsigned scan_mask =
+                        (cur_valid & p_nz_mask) != 0u ? (cur_valid & p_nz_mask) : cur_valid;
                     int my_min = 256;
 #pragma unroll
                     for (int k = 0; k < N; ++k) {
-                        if ((cur_valid >> k) & 1u) {
+                        if ((scan_mask >> k) & 1u) {
                             const int vc = int(s.vs_raw[t & 1][k_half][k]);
                             if (vc != 255) {
                                 my_max = max(my_max, vc);
@@ -1263,77 +1299,129 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                     }
                     if (my_max < 0) {
                         u_tile = u_cur;
-                    } else if (my_max - my_min > 40) {
-                        u_tile = 0;
+                    } else if (my_max - my_min <= 40) {
+                        u_tile = 131 - my_max;
                     } else {
-                        u_tile = 129 - my_max;
+                        const int mid = (my_max + my_min) >> 1;
+                        u_tile        = min(230 - my_max, max(-120, min(120, 127 - mid)));
                     }
                 }
 
-                int u_next = u_tile;
+                int u_next               = u_tile;
                 const unsigned half_mask = k_half ? 0xff00ff00u : 0x00ff00ffu;
                 if (!first_active) {
-                    const int du = u_tile - u_cur;
-                    if (__builtin_expect(du >= -3 && du <= 3, true)) {
-                        u_next = u_cur;
-                    } else if (du > 3) {
-                        // Bound upward exponent transition so o * al * 2^(u_next - u_cur) cannot overflow FP32.
-                        float o_max = 0.0f;
-#pragma unroll
-                        for (int b = 0; b < 8; ++b) {
-#pragma unroll
-                            for (int e = 0; e < 8; ++e) {
-                                const float v = fabsf(o[b][e] * ((e & 2) ? al_b : al_a));
-                                o_max         = fmaxf(o_max, v);
-                            }
-                        }
-                        o_max = fmaxf(o_max, __shfl_xor_sync(half_mask, o_max, 1));
-                        o_max = fmaxf(o_max, __shfl_xor_sync(half_mask, o_max, 2));
-                        o_max = fmaxf(o_max, __shfl_xor_sync(half_mask, o_max, 4));
-                        o_max = fmaxf(o_max, __shfl_xor_sync(half_mask, o_max, 16));
-                        if (o_max == 0.0f) {
-                            u_next = u_tile;
-                        } else if (!isfinite(o_max)) {
-                            u_next = u_cur;
-                        } else {
-                            const int exp_o  = fast_ilogb_plus1(o_max);
-                            const int max_up = max(0, 60 - exp_o);
-                            u_next           = min(u_tile, u_cur + max_up);
-                        }
-                    } else if (!tile_has_prob) {
+                    const int du          = u_tile - u_cur;
+                    const bool any_al_lt1 = __any_sync(half_mask, al_a != 1.0f || al_b != 1.0f) != 0;
+                    const bool need_guard = (du < -3 || du > 3) || (u_cur < 0 && any_al_lt1);
+                    if (__builtin_expect(!need_guard, true)) {
                         u_next = u_cur;
                     } else {
-                        // du < -3: protect existing nonzero numerator from underflow on extreme downward jumps.
-                        float o_min_pos = CUDART_INF_F;
+                        // Compute effective exponent range of (o * al) without multiplying o * al first,
+                        // preventing premature underflow when u_cur < 0 or du > 3.
+                        float o_max_a = 0.0f, o_max_b = 0.0f;
+                        float o_min_a = CUDART_INF_F, o_min_b = CUDART_INF_F;
+                        bool nonfin = !isfinite(al_a) || !isfinite(al_b);
 #pragma unroll
                         for (int b = 0; b < 8; ++b) {
 #pragma unroll
                             for (int e = 0; e < 8; ++e) {
-                                const float v = fabsf(o[b][e] * ((e & 2) ? al_b : al_a));
-                                if (v > 0.0f && isfinite(v)) o_min_pos = fminf(o_min_pos, v);
+                                const float v = fabsf(o[b][e]);
+                                if (!isfinite(v)) {
+                                    nonfin = true;
+                                } else if (v > 0.0f) {
+                                    if (e & 2) {
+                                        o_max_b = fmaxf(o_max_b, v);
+                                        o_min_b = fminf(o_min_b, v);
+                                    } else {
+                                        o_max_a = fmaxf(o_max_a, v);
+                                        o_min_a = fminf(o_min_a, v);
+                                    }
+                                }
                             }
                         }
-                        o_min_pos = fminf(o_min_pos, __shfl_xor_sync(half_mask, o_min_pos, 1));
-                        o_min_pos = fminf(o_min_pos, __shfl_xor_sync(half_mask, o_min_pos, 2));
-                        o_min_pos = fminf(o_min_pos, __shfl_xor_sync(half_mask, o_min_pos, 4));
-                        o_min_pos = fminf(o_min_pos, __shfl_xor_sync(half_mask, o_min_pos, 16));
-                        u_next    = u_tile;
-                        if (isfinite(o_min_pos) && o_min_pos > 0.0f) {
-                            const int exp_min = fast_ilogb_plus1(o_min_pos);
-                            if (exp_min + du < -120) {
-                                const int min_u = min(0, u_cur - max(0, exp_min + 120));
-                                u_next          = max(u_tile, min_u);
+                        int exp_max_eff = -10000;
+                        int exp_min_eff = 10000;
+                        if (!nonfin) {
+                            if (o_max_a > 0.0f && al_a > 0.0f) {
+                                const int ea = fast_ilogb_plus1(al_a);
+                                exp_max_eff  = max(exp_max_eff, fast_ilogb_plus1(o_max_a) + ea);
+                                exp_min_eff  = min(exp_min_eff, fast_ilogb_plus1(o_min_a) + ea);
+                            }
+                            if (o_max_b > 0.0f && al_b > 0.0f) {
+                                const int eb = fast_ilogb_plus1(al_b);
+                                exp_max_eff  = max(exp_max_eff, fast_ilogb_plus1(o_max_b) + eb);
+                                exp_min_eff  = min(exp_min_eff, fast_ilogb_plus1(o_min_b) + eb);
+                            }
+                        }
+                        const bool any_nonfin = __any_sync(half_mask, nonfin) != 0;
+                        exp_max_eff = max(exp_max_eff, __shfl_xor_sync(half_mask, exp_max_eff, 1));
+                        exp_max_eff = max(exp_max_eff, __shfl_xor_sync(half_mask, exp_max_eff, 2));
+                        exp_max_eff = max(exp_max_eff, __shfl_xor_sync(half_mask, exp_max_eff, 4));
+                        exp_max_eff = max(exp_max_eff, __shfl_xor_sync(half_mask, exp_max_eff, 16));
+                        exp_min_eff = min(exp_min_eff, __shfl_xor_sync(half_mask, exp_min_eff, 1));
+                        exp_min_eff = min(exp_min_eff, __shfl_xor_sync(half_mask, exp_min_eff, 2));
+                        exp_min_eff = min(exp_min_eff, __shfl_xor_sync(half_mask, exp_min_eff, 4));
+                        exp_min_eff = min(exp_min_eff, __shfl_xor_sync(half_mask, exp_min_eff, 16));
+
+                        const int u_tile_safe = (my_max >= 0) ? (230 - my_max) : 120;
+                        if (any_nonfin) {
+                            u_next = u_cur;
+                        } else if (exp_max_eff <= -9000) {
+                            u_next = (du < -3 && !tile_has_prob) ? u_cur : u_tile;
+                        } else {
+                            u_next = (du >= -3 && du <= 3) || (du < -3 && !tile_has_prob) ? u_cur
+                                                                                          : u_tile;
+                            const int max_up_u = u_cur + max(0, 60 - exp_max_eff);
+                            if (u_cur < 0 && exp_min_eff + (u_next - u_cur) < -100) {
+                                const int lift_u = min(min(0, u_tile_safe), max_up_u);
+                                u_next           = max(u_next, lift_u);
+                            }
+                            if (u_next > u_cur) {
+                                u_next = min(u_next, max_up_u);
+                            } else if (u_next < u_cur && exp_min_eff + (u_next - u_cur) < -120) {
+                                const int keep_u =
+                                    min(min(0, u_tile_safe), u_cur - max(0, exp_min_eff + 120));
+                                u_next = max(u_next, keep_u);
                             }
                         }
                     }
 
                     const int shift = u_next - u_cur;
                     if (__builtin_expect(shift == 0, true)) {
-                        if (__any_sync(half_mask, al_a != 1.0f || al_b != 1.0f)) {
+                        if (any_al_lt1) {
 #pragma unroll
                             for (int b = 0; b < 8; ++b) {
 #pragma unroll
                                 for (int e = 0; e < 8; ++e) o[b][e] *= (e & 2) ? al_b : al_a;
+                            }
+                        }
+                    } else if (shift > 0) {
+                        // Absorb upward shift into small al first so o * al cannot underflow prematurely.
+                        const auto prep_up = [&](float al, float& al_s, float& m0, float& m1,
+                                                 float& m2) {
+                            if (al > 0.0f && isfinite(al)) {
+                                const int s_al = min(shift, max(0, -fast_ilogb_plus1(al)));
+                                float a0, a1;
+                                split_pow2_2(s_al, a0, a1);
+                                al_s = (al * a0) * a1;
+                                split_pow2_3(shift - s_al, m0, m1, m2);
+                            } else {
+                                al_s = al;
+                                split_pow2_3(shift, m0, m1, m2);
+                            }
+                        };
+                        float ala_s, ma0, ma1, ma2;
+                        float alb_s, mb0, mb1, mb2;
+                        prep_up(al_a, ala_s, ma0, ma1, ma2);
+                        prep_up(al_b, alb_s, mb0, mb1, mb2);
+#pragma unroll
+                        for (int b = 0; b < 8; ++b) {
+#pragma unroll
+                            for (int e = 0; e < 8; ++e) {
+                                if (e & 2)
+                                    o[b][e] = (((o[b][e] * alb_s) * mb0) * mb1) * mb2;
+                                else
+                                    o[b][e] = (((o[b][e] * ala_s) * ma0) * ma1) * ma2;
                             }
                         }
                     } else {
@@ -1351,9 +1439,12 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 u_cur        = u_next;
                 first_active = false;
 
-                const int du_tile       = u_next - u_tile;
-                const bool use_fp32_pv  =
-                    __any_sync(0xffffffffu, tile_wide || du_tile < -3 || du_tile > 3) != 0;
+                // FP16 PV fast path requires 1.0 <= pk2 * vs_h16 <= 32768.0 (zero P*V underflow/overflow).
+                const int du_tile      = u_next - u_tile;
+                const bool use_fp32_pv = __any_sync(0xffffffffu, tile_wide || du_tile < -3 ||
+                                                                     du_tile > 3 ||
+                                                                     tile_spread > 12 + du_tile) !=
+                                         0;
                 const unsigned* sp_warp = s.sp16 + warp * 64;
 
                 if (__builtin_expect(!use_fp32_pv, true)) {
@@ -1401,22 +1492,17 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         }
                     }
                 } else {
-                    // Range-preserving FP32 PV path for wide V spreads, NaN scales, or capped exponents.
-                    const int c0     = qp * 64 + (lane & 2);
-                    const int h0_off = m0 * 8;
-                    const int h1_off = m1 * 8;
+                    // Range-preserving FP32 PV path (full FP32 probabilities + 3-factor V scale).
+                    const int c0           = qp * 64 + (lane & 2);
+                    const float* sp32_warp = s.sp32 + warp * 128;
+                    const float* sp32_0    = sp32_warp + m0 * 16;
+                    const float* sp32_1    = sp32_warp + m1 * 16;
 #pragma unroll 1
                     for (int k = 0; k < N; ++k) {
                         if (!((cur_valid >> k) & 1u)) continue;
-                        const unsigned p0_pair = sp_warp[h0_off + (k >> 1)];
-                        const unsigned p1_pair = sp_warp[h1_off + (k >> 1)];
-                        const __half2 p0_h2    = *reinterpret_cast<const __half2*>(&p0_pair);
-                        const __half2 p1_h2    = *reinterpret_cast<const __half2*>(&p1_pair);
-                        const float pk0 =
-                            __half2float((k & 1) ? __high2half(p0_h2) : __low2half(p0_h2));
-                        const float pk1 =
-                            __half2float((k & 1) ? __high2half(p1_h2) : __low2half(p1_h2));
-                        const std::uint8_t vc  = s.vs_raw[t & 1][k_half][k];
+                        const float pk0       = sp32_0[k];
+                        const float pk1       = sp32_1[k];
+                        const std::uint8_t vc = s.vs_raw[t & 1][k_half][k];
                         float vm0 = CUDART_NAN_F, vm1 = 1.0f, vm2 = 1.0f;
                         if (vc != 255u) split_pow2_3(int(vc) - 119 + u_cur, vm0, vm1, vm2);
                         const std::uint8_t* vk = s.bufV + k * KvLd;

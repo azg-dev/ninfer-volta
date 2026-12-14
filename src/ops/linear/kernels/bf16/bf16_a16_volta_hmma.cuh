@@ -30,14 +30,14 @@ __device__ __forceinline__ half2 bf16x2_to_half2(unsigned bits) {
     return __floats2half2_rn(f.x, f.y);
 }
 
-__device__ __forceinline__ bool bf16_holder_exceeds(float y_hat, unsigned tok_x_max_u,
+__device__ __forceinline__ bool bf16_holder_exceeds(float ref_mag, unsigned tok_x_max_u,
                                                     float tok_dx_l1, unsigned row_w_max_u,
                                                     float row_dw_l1) {
     if (tok_dx_l1 == 0.0f && row_dw_l1 == 0.0f) return false;
     const float x_max = __uint_as_float(tok_x_max_u << 16);
     const float w_max = __uint_as_float(row_w_max_u << 16);
     const float bound = 2.0f * (tok_dx_l1 * w_max + x_max * row_dw_l1);
-    return !isfinite(bound) || bound > 1e-6f * fabsf(y_hat);
+    return !isfinite(bound) || !isfinite(ref_mag) || bound > 1e-6f * ref_mag;
 }
 
 __device__ __forceinline__ float dot_bf16_row_fp32(const __nv_bfloat16* x_row,
@@ -245,13 +245,21 @@ __device__ __forceinline__ void bf16_volta_qpn_body(
 #pragma unroll
             for (int w = 0; w < Warps; ++w) val += partial[w][e];
             val *= (1.0f / 1024.0f);
-            if (__builtin_expect(
-                    any_issue && (tok_x_ovf[tok] != 0u || row_w_ovf[local] != 0u ||
-                                  bf16_holder_exceeds(val, tok_x_max_u[tok], tok_dx_l1[tok],
-                                                      row_w_max_u[local], row_dw_l1[local])),
-                    false)) {
-                val = dot_bf16_row_fp32(x + std::int64_t(tok) * p.k,
-                                        p.weight + std::int64_t(row) * p.k, p.k);
+            if (__builtin_expect(any_issue, false)) {
+                bool need_fb = (tok_x_ovf[tok] != 0u || row_w_ovf[local] != 0u);
+                if (!need_fb && (tok_dx_l1[tok] > 0.0f || row_dw_l1[local] > 0.0f)) {
+                    float ref_mag = fabsf(val);
+                    if constexpr (!Paired) {
+                        const float after = epilogue.apply(row, token0 + tok, val);
+                        ref_mag           = isfinite(after) ? fminf(ref_mag, fabsf(after)) : 0.0f;
+                    }
+                    need_fb = bf16_holder_exceeds(ref_mag, tok_x_max_u[tok], tok_dx_l1[tok],
+                                                  row_w_max_u[local], row_dw_l1[local]);
+                }
+                if (need_fb) {
+                    val = dot_bf16_row_fp32(x + std::int64_t(tok) * p.k,
+                                            p.weight + std::int64_t(row) * p.k, p.k);
+                }
             }
             partial[0][e] = val;
         }
@@ -538,11 +546,11 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
                 if (__builtin_expect(any_issue, false)) {
                     const bool g_fb =
                         tok_x_ovf[tok] != 0u || row_w_ovf[rl] != 0u ||
-                        bf16_holder_exceeds(g, tok_x_max_u[tok], tok_dx_l1[tok], row_w_max_u[rl],
-                                            row_dw_l1[rl]);
+                        bf16_holder_exceeds(fabsf(g), tok_x_max_u[tok], tok_dx_l1[tok],
+                                            row_w_max_u[rl], row_dw_l1[rl]);
                     const bool u_fb =
                         tok_x_ovf[tok] != 0u || row_w_ovf[rl + BM / 2] != 0u ||
-                        bf16_holder_exceeds(u, tok_x_max_u[tok], tok_dx_l1[tok],
+                        bf16_holder_exceeds(fabsf(u), tok_x_max_u[tok], tok_dx_l1[tok],
                                             row_w_max_u[rl + BM / 2], row_dw_l1[rl + BM / 2]);
                     if (g_fb) {
                         g = dot_bf16_row_fp32(p.x + std::int64_t(token0 + tok) * p.k,
@@ -571,15 +579,21 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
                     if (local_t < tokens && row < p.rows) {
                         const int tok = token0 + local_t;
                         float v       = c[mi][ni][i] * (1.0f / 1024.0f);
-                        if (__builtin_expect(
-                                any_issue &&
-                                    (tok_x_ovf[local_t] != 0u || row_w_ovf[local_r] != 0u ||
-                                     bf16_holder_exceeds(v, tok_x_max_u[local_t],
-                                                         tok_dx_l1[local_t], row_w_max_u[local_r],
-                                                         row_dw_l1[local_r])),
-                                false)) {
-                            v = dot_bf16_row_fp32(p.x + std::int64_t(tok) * p.k,
-                                                  p.weight + std::int64_t(row) * p.k, p.k);
+                        if (__builtin_expect(any_issue, false)) {
+                            bool need_fb = (tok_x_ovf[local_t] != 0u || row_w_ovf[local_r] != 0u);
+                            if (!need_fb &&
+                                (tok_dx_l1[local_t] > 0.0f || row_dw_l1[local_r] > 0.0f)) {
+                                const float after = epilogue.apply(row, tok, v);
+                                const float ref_mag =
+                                    isfinite(after) ? fminf(fabsf(v), fabsf(after)) : 0.0f;
+                                need_fb = bf16_holder_exceeds(
+                                    ref_mag, tok_x_max_u[local_t], tok_dx_l1[local_t],
+                                    row_w_max_u[local_r], row_dw_l1[local_r]);
+                            }
+                            if (need_fb) {
+                                v = dot_bf16_row_fp32(p.x + std::int64_t(tok) * p.k,
+                                                      p.weight + std::int64_t(row) * p.k, p.k);
+                            }
                         }
                         output.store(row, tok, epilogue.apply(row, tok, v));
                     }
