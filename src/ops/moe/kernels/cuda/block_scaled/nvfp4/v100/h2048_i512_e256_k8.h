@@ -23,7 +23,7 @@ inline constexpr std::array kAllocationBoundaries{kDecode + 1, kDecodeGrouped, k
                                                   1024,        1025};
 
 inline int job_columns(int tokens) {
-    return tokens <= kDecodeGrouped ? 8 : (tokens <= 512 ? 32 : (tokens <= 1024 ? 64 : 128));
+    return tokens <= kDecodeGrouped ? 8 : (tokens <= 512 ? 32 : 64);
 }
 
 struct Storage {
@@ -36,6 +36,9 @@ struct Storage {
     std::uint16_t* product_fp16    = nullptr;
     float* product_scale           = nullptr;
     std::uint8_t* product_fallback = nullptr;
+    int* small_job_experts         = nullptr;
+    int* small_job_columns         = nullptr;
+    int* small_jobs                = nullptr;
     Tensor shared_product;
     Tensor shared_output;
     VoltaLinearScratch shared_gate_scratch;
@@ -94,6 +97,11 @@ Storage allocate(Arena& arena, const SwiGLUProfile&, const SwiGLUProfile* shared
     s.product_scale = static_cast<float*>(arena.alloc(DType::FP32, {assignments}, 256).data);
     s.product_fallback =
         static_cast<std::uint8_t*>(arena.alloc_bytes(std::size_t(assignments), 256).data);
+    if (tokens > 512) {
+        s.small_job_experts = ints(E);
+        s.small_job_columns = ints(E);
+        s.small_jobs        = ints(1);
+    }
     return s;
 }
 
