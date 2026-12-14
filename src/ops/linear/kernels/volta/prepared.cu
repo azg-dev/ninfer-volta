@@ -237,6 +237,13 @@ void volta_linear_add(const Tensor& x, const Weight& w, Tensor& out, VoltaLinear
     }
 }
 
+void volta_warmup_cublas() { volta_warmup_cublas_impl(); }
+
+bool volta_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t c_type, int m,
+                          int n, int k, float alpha, cudaStream_t stream) {
+    return volta_cublas_gemm_tn_impl(a, b, c, c_type, m, n, k, alpha, stream);
+}
+
 void volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                          cudaStream_t stream) {
     if (x.ne[1] >= 128) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);

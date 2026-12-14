@@ -15,9 +15,14 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <mutex>
 #include <stdexcept>
 #include <string>
+
+namespace ninfer::ops::detail {
+void volta_warmup_cublas();
+bool volta_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t c_type, int m,
+                          int n, int k, float alpha, cudaStream_t stream);
+} // namespace ninfer::ops::detail
 
 namespace ninfer::ops::detail::hc::mix::fp8 {
 namespace {
@@ -1193,35 +1198,9 @@ inline bool hc_cublas_can_launch(cudaStream_t stream) {
 
 inline void hc_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t c_type, int m,
                               int n, int k, float alpha, cudaStream_t stream) {
-    int dev = 0;
-    CUDA_CHECK(cudaGetDevice(&dev));
-    struct DeviceCublas {
-        std::mutex mu;
-        cublasHandle_t handle = nullptr;
-    };
-    static DeviceCublas slots[16];
-    auto& slot = slots[dev];
-    std::lock_guard<std::mutex> lock(slot.mu);
-    if (!slot.handle) {
-        cublasStatus_t cst = cublasCreate(&slot.handle);
-        if (cst != CUBLAS_STATUS_SUCCESS) {
-            slot.handle = nullptr;
-            throw std::runtime_error("HC cuBLAS create failed: status " +
-                                     std::to_string(static_cast<int>(cst)));
-        }
-        (void)cublasSetMathMode(slot.handle, CUBLAS_TENSOR_OP_MATH);
+    if (!ninfer::ops::detail::volta_cublas_gemm_tn(a, b, c, c_type, m, n, k, alpha, stream)) {
+        throw std::runtime_error("HC cuBLAS GEMM failed to launch");
     }
-    cublasStatus_t st = cublasSetStream(slot.handle, stream);
-    if (st == CUBLAS_STATUS_SUCCESS) st = cublasSetWorkspace(slot.handle, nullptr, 0);
-    if (st == CUBLAS_STATUS_SUCCESS) {
-        const float zero = 0.0f;
-        st = cublasGemmEx(slot.handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, a, CUDA_R_16F, k,
-                          b, CUDA_R_16F, k, &zero, c, c_type, m, CUBLAS_COMPUTE_32F,
-                          CUBLAS_GEMM_DEFAULT_TENSOR_OP);
-    }
-    if (st != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("HC cuBLAS GEMM failed: status " +
-                                 std::to_string(static_cast<int>(st)));
 }
 
 // Decode both W_down [256, 8192] and W_up [8192, 256] from FP8 E4M3 -> 2^-8 scaled FP16 once per call.
@@ -1716,6 +1695,7 @@ std::size_t prefill_capacity_v100(int tokens, bool fused) {
 std::size_t capacity_v100_h2048(LinearPolicy, LinearPolicy, bool, int first, int last) {
     std::size_t peak = legacy_capacity_v100(first, last);
     if (last > kFusedHmmaBatchedMaxM) {
+        ninfer::ops::detail::volta_warmup_cublas();
         peak = std::max(peak, prefill_capacity_v100(last, false));
     }
     return peak;
@@ -2204,6 +2184,7 @@ std::size_t fused_capacity_v100_h2048(LinearPolicy down, LinearPolicy up, bool i
         cap = std::max(cap, layout.peak_bytes(1));
     }
     if (last > kFusedHmmaBatchedMaxM) {
+        ninfer::ops::detail::volta_warmup_cublas();
         cap = std::max(cap, prefill_capacity_v100(last, true));
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc(DType::BF16, {kWidth, kStreams, last});

@@ -301,8 +301,32 @@ using VoltaGemm = cutlass::gemm::device::Gemm<
     cutlass::epilogue::thread::LinearCombination<float, 4, float, float>,
     cutlass::gemm::threadblock::GemmIdentityThreadblockSwizzle<8>, 2>;
 
-inline bool run_volta_cublas_f32(const half* weight, const half* acts, float* out_f32, int rows,
-                                 int tokens, int k, cudaStream_t stream) {
+struct VoltaDeviceCublasSlot {
+    std::mutex mu;
+    cublasHandle_t handle = nullptr;
+};
+
+inline VoltaDeviceCublasSlot& volta_cublas_slot(int dev) {
+    static VoltaDeviceCublasSlot slots[16];
+    return slots[dev];
+}
+
+inline void volta_warmup_cublas_impl() {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
+    auto& slot = volta_cublas_slot(dev);
+    std::lock_guard<std::mutex> lock(slot.mu);
+    if (!slot.handle) {
+        if (cublasCreate(&slot.handle) == CUBLAS_STATUS_SUCCESS) {
+            (void)cublasSetMathMode(slot.handle, CUBLAS_TENSOR_OP_MATH);
+        } else {
+            slot.handle = nullptr;
+        }
+    }
+}
+
+inline bool volta_cublas_gemm_tn_impl(const half* a, const half* b, void* c, cudaDataType_t c_type,
+                                      int m, int n, int k, float alpha, cudaStream_t stream) {
     cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
     if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone)
         return false;
@@ -310,12 +334,7 @@ inline bool run_volta_cublas_f32(const half* weight, const half* acts, float* ou
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
 
-    struct DeviceCublas {
-        std::mutex mu;
-        cublasHandle_t handle = nullptr;
-    };
-    static DeviceCublas slots[16];
-    auto& slot = slots[dev];
+    auto& slot = volta_cublas_slot(dev);
     std::lock_guard<std::mutex> lock(slot.mu);
     if (!slot.handle) {
         if (cublasCreate(&slot.handle) != CUBLAS_STATUS_SUCCESS) {
@@ -327,16 +346,20 @@ inline bool run_volta_cublas_f32(const half* weight, const half* acts, float* ou
     if (cublasSetStream(slot.handle, stream) != CUBLAS_STATUS_SUCCESS) return false;
     if (cublasSetWorkspace(slot.handle, nullptr, 0) != CUBLAS_STATUS_SUCCESS) return false;
 
-    const float one   = 1.0f;
     const float zero  = 0.0f;
-    cublasStatus_t st = cublasGemmEx(slot.handle, CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, k, &one,
-                                     weight, CUDA_R_16F, k, acts, CUDA_R_16F, k, &zero, out_f32,
-                                     CUDA_R_32F, rows, CUBLAS_COMPUTE_32F,
-                                     CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    cublasStatus_t st = cublasGemmEx(slot.handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, a,
+                                     CUDA_R_16F, k, b, CUDA_R_16F, k, &zero, c, c_type, m,
+                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
     if (st != CUBLAS_STATUS_SUCCESS)
-        throw std::runtime_error("Volta cuBLAS FP32 GEMM failed: status " +
+        throw std::runtime_error("Volta cuBLAS GEMM failed: status " +
                                  std::to_string(static_cast<int>(st)));
     return true;
+}
+
+inline bool run_volta_cublas_f32(const half* weight, const half* acts, float* out_f32, int rows,
+                                 int tokens, int k, cudaStream_t stream) {
+    return volta_cublas_gemm_tn_impl(weight, acts, out_f32, CUDA_R_32F, rows, tokens, k, 1.0f,
+                                     stream);
 }
 
 template <bool Paired, class Operands, class Output, class Epilogue>
