@@ -59,6 +59,12 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
 
     __shared__ __align__(16) half w_s[2 * kHeads * kStride];
     __shared__ __align__(16) half x_s[kBN * kStride];
+    __shared__ unsigned s_w_ovf[2 * kHeads];
+    __shared__ unsigned s_w_max_u[2 * kHeads];
+    __shared__ float s_dw_l1[2 * kHeads];
+    __shared__ unsigned s_x_ovf[kBN];
+    __shared__ unsigned s_x_max_u[kBN];
+    __shared__ float s_dx_l1[kBN];
 
     const int tid    = int(threadIdx.x);
     const int warp   = tid >> 5;
@@ -78,39 +84,49 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
     const auto* wb_ptr = b_weight + std::int64_t(row_l) * kHidden;
     const auto* x_ptr  = row_l < count ? (x + std::int64_t(token0 + row_l) * kHidden) : nullptr;
 
-    unsigned bad_flag = 0u;
-    unsigned max_w_u = 0u, max_x_u = 0u;
+    unsigned wa_ovf = 0u, wb_ovf = 0u, x_ovf = 0u;
+    unsigned wa_max = 0u, wb_max = 0u, x_max = 0u;
+    float dwa_l1 = 0.0f, dwb_l1 = 0.0f, dx_l1 = 0.0f;
 
-    const auto conv_store_w = [&](half* dst, uint4 raw, unsigned& max_u) {
+    const auto conv_store_w = [&](half* dst, uint4 raw, unsigned& ovf, unsigned& max_u,
+                                  float& err_l1) {
         const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
         __align__(16) half2 h[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const unsigned lo = words[j] & 0x7fffu;
             const unsigned hi = (words[j] >> 16) & 0x7fffu;
-            const unsigned mx = max(lo, hi);
-            max_u             = max(max_u, mx);
-            // Scale W by 64 (2^6): bit-exact in FP16 for [2^-23, 2^10) = [0x3400, 0x4480).
-            if (mx >= 0x4480u) bad_flag = 1u;
-            const float2 f = common::bf16x2_bits_to_float2(words[j]);
-            h[j]           = __floats2half2_rn(f.x * 64.0f, f.y * 64.0f);
+            const float2 f    = common::bf16x2_bits_to_float2(words[j]);
+            h[j]              = __floats2half2_rn(f.x * 64.0f, f.y * 64.0f);
+            max_u             = max(max_u, max(lo, hi));
+            if (__builtin_expect(lo >= 0x4480u || hi >= 0x4480u, false)) {
+                ovf = 1u;
+            } else if (__builtin_expect((lo != 0u && lo < 0x3400u) || (hi != 0u && hi < 0x3400u),
+                                        false)) {
+                const float2 hf = __half22float2(h[j]);
+                err_l1 += fabsf(f.x - hf.x * (1.0f / 64.0f)) + fabsf(f.y - hf.y * (1.0f / 64.0f));
+            }
         }
         common::store_vec(dst, *reinterpret_cast<const uint4*>(h));
     };
 
-    const auto conv_store_x = [&](half* dst, uint4 raw, unsigned& max_u) {
+    const auto conv_store_x = [&](half* dst, uint4 raw) {
         const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
         __align__(16) half2 h[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const unsigned lo = words[j] & 0x7fffu;
             const unsigned hi = (words[j] >> 16) & 0x7fffu;
-            const unsigned mx = max(lo, hi);
-            max_u             = max(max_u, mx);
-            // Scale X by 16 (2^4): bit-exact in FP16 for [2^-21, 2^12) = [0x3500, 0x4580).
-            if (mx >= 0x4580u) bad_flag = 1u;
-            const float2 f = common::bf16x2_bits_to_float2(words[j]);
-            h[j]           = __floats2half2_rn(f.x * 16.0f, f.y * 16.0f);
+            const float2 f    = common::bf16x2_bits_to_float2(words[j]);
+            h[j]              = __floats2half2_rn(f.x * 16.0f, f.y * 16.0f);
+            x_max             = max(x_max, max(lo, hi));
+            if (__builtin_expect(lo >= 0x4580u || hi >= 0x4580u, false)) {
+                x_ovf = 1u;
+            } else if (__builtin_expect((lo != 0u && lo < 0x3500u) || (hi != 0u && hi < 0x3500u),
+                                        false)) {
+                const float2 hf = __half22float2(h[j]);
+                dx_l1 += fabsf(f.x - hf.x * (1.0f / 16.0f)) + fabsf(f.y - hf.y * (1.0f / 16.0f));
+            }
         }
         common::store_vec(dst, *reinterpret_cast<const uint4*>(h));
     };
@@ -124,9 +140,9 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
 
 #pragma unroll 1
     for (int kt = 0; kt < kKTiles; ++kt) {
-        conv_store_w(w_s + row_l * kStride + k_l, rwa, max_w_u);
-        conv_store_w(w_s + (kHeads + row_l) * kStride + k_l, rwb, max_w_u);
-        conv_store_x(x_s + row_l * kStride + k_l, rx, max_x_u);
+        conv_store_w(w_s + row_l * kStride + k_l, rwa, wa_ovf, wa_max, dwa_l1);
+        conv_store_w(w_s + (kHeads + row_l) * kStride + k_l, rwb, wb_ovf, wb_max, dwb_l1);
+        conv_store_x(x_s + row_l * kStride + k_l, rx);
         __syncthreads();
 
         if (kt + 1 < kKTiles) {
@@ -143,38 +159,51 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
             const uint4 a0 = common::load_vec<uint4>(x_s + (warp_n * 16 + r) * kStride + k8);
             const uint4 a1 = common::load_vec<uint4>(x_s + (warp_n * 16 + 8 + r) * kStride + k8);
             volta_qpn_mma(c[0], a0.x, a0.y, bv.x, bv.y);
-            volta_qpn_mma(c[0], a0.z, a0.w, bv.z, bv.w);
             volta_qpn_mma(c[1], a1.x, a1.y, bv.x, bv.y);
+            volta_qpn_mma(c[0], a0.z, a0.w, bv.z, bv.w);
             volta_qpn_mma(c[1], a1.z, a1.w, bv.z, bv.w);
         }
         __syncthreads();
     }
 
-    const bool any_overflow = __syncthreads_or(bad_flag != 0u) != 0;
-    const bool w_has_normal = __syncthreads_or(max_w_u >= 0x3780u) != 0;
-    const bool w_has_nz     = __syncthreads_or(max_w_u != 0u) != 0;
-    const bool x_has_normal = __syncthreads_or(max_x_u >= 0x3880u) != 0;
-    const bool x_has_nz     = __syncthreads_or(max_x_u != 0u) != 0;
-    const bool use_fp32     = any_overflow || (w_has_nz && !w_has_normal) || (x_has_nz && !x_has_normal);
-
-    if (__builtin_expect(use_fp32, false)) {
-        for (int e = tid; e < count * (2 * kHeads); e += 128) {
-            const int tok_l = e / (2 * kHeads);
-            const int r2    = e - tok_l * (2 * kHeads);
-            const bool is_b = r2 >= kHeads;
-            const int head  = is_b ? (r2 - kHeads) : r2;
-            const int tok   = token0 + tok_l;
-            const float val = dot_bf16_k2048_fp32(
-                x + std::int64_t(tok) * kHidden,
-                (is_b ? b_weight : a_weight) + std::int64_t(head) * kHidden);
-            const std::int64_t out_idx = std::int64_t(tok) * kHeads + head;
-            if (is_b)
-                beta_out[out_idx] = common::sigmoid(val);
-            else
-                g_out[out_idx] = -expf(a_log[head]) * common::softplus(val + dt_bias[head]);
-        }
-        return;
+    const auto reduce4_or = [](unsigned v) {
+        v |= __shfl_xor_sync(0xffffffffu, v, 1);
+        v |= __shfl_xor_sync(0xffffffffu, v, 2);
+        return v;
+    };
+    const auto reduce4_max = [](unsigned v) {
+        v = max(v, __shfl_xor_sync(0xffffffffu, v, 1));
+        v = max(v, __shfl_xor_sync(0xffffffffu, v, 2));
+        return v;
+    };
+    const auto reduce4_sum = [](float v) {
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        return v;
+    };
+    wa_ovf = reduce4_or(wa_ovf);
+    wb_ovf = reduce4_or(wb_ovf);
+    x_ovf  = reduce4_or(row_l < count ? x_ovf : 0u);
+    wa_max = reduce4_max(wa_max);
+    wb_max = reduce4_max(wb_max);
+    x_max  = reduce4_max(row_l < count ? x_max : 0u);
+    dwa_l1 = reduce4_sum(dwa_l1);
+    dwb_l1 = reduce4_sum(dwb_l1);
+    dx_l1  = reduce4_sum(row_l < count ? dx_l1 : 0.0f);
+    if ((lane & 3) == 0) {
+        s_w_ovf[row_l]           = wa_ovf;
+        s_w_max_u[row_l]         = wa_max;
+        s_dw_l1[row_l]           = dwa_l1;
+        s_w_ovf[kHeads + row_l]  = wb_ovf;
+        s_w_max_u[kHeads + row_l] = wb_max;
+        s_dw_l1[kHeads + row_l]  = dwb_l1;
+        s_x_ovf[row_l]           = x_ovf;
+        s_x_max_u[row_l]         = x_max;
+        s_dx_l1[row_l]           = dx_l1;
     }
+    const bool any_issue =
+        __syncthreads_or(wa_ovf != 0u || wb_ovf != 0u || x_ovf != 0u || dwa_l1 > 0.0f ||
+                         dwb_l1 > 0.0f || dx_l1 > 0.0f) != 0;
 
 #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
@@ -185,8 +214,24 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
             const int local_t = warp_n * 16 + ni * 8 + tok_idx;
             if (local_t < count) {
                 const int head             = qp * 8 + col_idx;
-                const std::int64_t out_idx = std::int64_t(token0 + local_t) * kHeads + head;
-                const float val            = c[ni][i] * (1.0f / 1024.0f);
+                const int w_slot           = warp_m * kHeads + head;
+                const int tok              = token0 + local_t;
+                const std::int64_t out_idx = std::int64_t(tok) * kHeads + head;
+                float val                  = c[ni][i] * (1.0f / 1024.0f);
+                if (__builtin_expect(any_issue, false)) {
+                    bool need_fb = (s_w_ovf[w_slot] != 0u || s_x_ovf[local_t] != 0u);
+                    if (!need_fb && (s_dx_l1[local_t] > 0.0f || s_dw_l1[w_slot] > 0.0f)) {
+                        const float xm    = __uint_as_float(s_x_max_u[local_t] << 16);
+                        const float wm    = __uint_as_float(s_w_max_u[w_slot] << 16);
+                        const float bound = 2.0f * (s_dx_l1[local_t] * wm + xm * s_dw_l1[w_slot]);
+                        if (!isfinite(bound) || bound > 1e-6f * fabsf(val)) need_fb = true;
+                    }
+                    if (need_fb) {
+                        val = dot_bf16_k2048_fp32(
+                            x + std::int64_t(tok) * kHidden,
+                            (warp_m ? b_weight : a_weight) + std::int64_t(head) * kHidden);
+                    }
+                }
                 if (warp_m == 0) {
                     g_out[out_idx] =
                         -expf(a_log[head]) * common::softplus(val + dt_bias[head]);

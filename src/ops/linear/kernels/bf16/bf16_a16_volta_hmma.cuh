@@ -30,6 +30,16 @@ __device__ __forceinline__ half2 bf16x2_to_half2(unsigned bits) {
     return __floats2half2_rn(f.x, f.y);
 }
 
+__device__ __forceinline__ bool bf16_holder_exceeds(float y_hat, unsigned tok_x_max_u,
+                                                    float tok_dx_l1, unsigned row_w_max_u,
+                                                    float row_dw_l1) {
+    if (tok_dx_l1 == 0.0f && row_dw_l1 == 0.0f) return false;
+    const float x_max = __uint_as_float(tok_x_max_u << 16);
+    const float w_max = __uint_as_float(row_w_max_u << 16);
+    const float bound = 2.0f * (tok_dx_l1 * w_max + x_max * row_dw_l1);
+    return !isfinite(bound) || bound > 1e-6f * fabsf(y_hat);
+}
+
 __device__ __forceinline__ float dot_bf16_row_fp32(const __nv_bfloat16* x_row,
                                                    const __nv_bfloat16* w_row, int k) {
     float sum = 0.0f;
@@ -66,7 +76,12 @@ __device__ __forceinline__ void bf16_volta_qpn_body(
 
     __shared__ __align__(16) half x_s[TileCols * kXStride];
     __shared__ float partial[Warps][TileCols * 32];
-    __shared__ unsigned row_w_max[32];
+    __shared__ unsigned row_w_ovf[32];
+    __shared__ unsigned row_w_max_u[32];
+    __shared__ float row_dw_l1[32];
+    __shared__ unsigned tok_x_ovf[TileCols];
+    __shared__ unsigned tok_x_max_u[TileCols];
+    __shared__ float tok_dx_l1[TileCols];
 
     const int tid    = int(threadIdx.x);
     const int lane   = tid & 31;
@@ -77,7 +92,16 @@ __device__ __forceinline__ void bf16_volta_qpn_body(
     const int tokens = min(TileCols, p.tokens - token0);
     const auto* x    = p.x + std::int64_t(token0) * p.k;
 
-    if (tid < 32) row_w_max[tid] = 0u;
+    if (tid < 32) {
+        row_w_ovf[tid]   = 0u;
+        row_w_max_u[tid] = 0u;
+        row_dw_l1[tid]   = 0.0f;
+    }
+    if (tid < TileCols) {
+        tok_x_ovf[tid]   = 0u;
+        tok_x_max_u[tid] = 0u;
+        tok_dx_l1[tid]   = 0.0f;
+    }
     __syncthreads();
 
     const int local_row  = qp * 8 + r;
@@ -86,9 +110,12 @@ __device__ __forceinline__ void bf16_volta_qpn_body(
     const auto* w_base   = p.weight + std::int64_t(safe_row) * p.k;
 
     float c[Tiles][8]{};
-    unsigned bad_flag = 0u;
-    unsigned max_x_u  = 0u;
-    unsigned w_max    = 0u;
+    unsigned w_ovf   = 0u;
+    unsigned w_max_u = 0u;
+    float dw_l1      = 0.0f;
+    unsigned x_ovf[Tiles]{};
+    unsigned x_max_u[Tiles]{};
+    float dx_l1[Tiles]{};
 
     const auto load_w8 = [&](int k_off) -> uint4 {
         return k_off < p.k ? __ldcs(reinterpret_cast<const uint4*>(w_base + k_off))
@@ -105,7 +132,7 @@ __device__ __forceinline__ void bf16_volta_qpn_body(
         const uint4 w2 = load_w8(wk + 16);
         const uint4 w3 = load_w8(wk + 24);
 
-        // Stage TileCols x kChunkK BF16 -> FP16 in SMEM (exactly Tiles uint4 loads per thread).
+        // Stage TileCols x kChunkK BF16 -> scaled FP16 (*16) with per-token Hölder error tracking.
 #pragma unroll
         for (int s = 0; s < Tiles; ++s) {
             const int item = tid + s * kThreads;
@@ -120,10 +147,18 @@ __device__ __forceinline__ void bf16_volta_qpn_body(
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const unsigned lo = words[j] & 0x7fffu, hi = (words[j] >> 16) & 0x7fffu;
-                const unsigned mx = max(lo, hi);
-                max_x_u           = max(max_x_u, mx);
-                if (mx >= 0x4780u) bad_flag = 1u;
-                h[j] = bf16x2_to_half2(words[j]);
+                const float2 f = common::bf16x2_bits_to_float2(words[j]);
+                h[j]           = __floats2half2_rn(f.x * 16.0f, f.y * 16.0f);
+                x_max_u[s]     = max(x_max_u[s], max(lo, hi));
+                if (__builtin_expect(lo >= 0x4580u || hi >= 0x4580u, false)) {
+                    x_ovf[s] = 1u;
+                } else if (__builtin_expect((lo != 0u && lo < 0x3500u) ||
+                                            (hi != 0u && hi < 0x3500u),
+                                            false)) {
+                    const float2 hf = __half22float2(h[j]);
+                    dx_l1[s] += fabsf(f.x - hf.x * (1.0f / 16.0f)) +
+                                fabsf(f.y - hf.y * (1.0f / 16.0f));
+                }
             }
             *reinterpret_cast<uint4*>(x_s + tok * kXStride + kk) =
                 *reinterpret_cast<const uint4*>(h);
@@ -136,10 +171,18 @@ __device__ __forceinline__ void bf16_volta_qpn_body(
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const unsigned lo = ww[j] & 0x7fffu, hi = (ww[j] >> 16) & 0x7fffu;
-                const unsigned mx = max(lo, hi);
-                w_max             = max(w_max, mx);
-                if (mx >= 0x4780u) bad_flag = 1u;
-                b[j] = bf16x2_to_half2(ww[j]);
+                const float2 f = common::bf16x2_bits_to_float2(ww[j]);
+                b[j]           = __floats2half2_rn(f.x * 64.0f, f.y * 64.0f);
+                w_max_u        = max(w_max_u, max(lo, hi));
+                if (__builtin_expect(lo >= 0x4480u || hi >= 0x4480u, false)) {
+                    w_ovf = 1u;
+                } else if (__builtin_expect((lo != 0u && lo < 0x3400u) ||
+                                            (hi != 0u && hi < 0x3400u),
+                                            false)) {
+                    const float2 hf = __half22float2(b[j]);
+                    dw_l1 += fabsf(f.x - hf.x * (1.0f / 64.0f)) +
+                             fabsf(f.y - hf.y * (1.0f / 64.0f));
+                }
             }
             const auto* bv = reinterpret_cast<const unsigned*>(b);
 #pragma unroll
@@ -160,7 +203,25 @@ __device__ __forceinline__ void bf16_volta_qpn_body(
         __syncthreads();
     }
 
-    if (w_max != 0u) atomicMax(&row_w_max[local_row], w_max);
+    bool local_issue = (w_ovf != 0u || dw_l1 > 0.0f);
+    if (w_ovf != 0u) atomicOr(&row_w_ovf[local_row], 1u);
+    if (w_max_u != 0u) atomicMax(&row_w_max_u[local_row], w_max_u);
+    if (dw_l1 > 0.0f) atomicAdd(&row_dw_l1[local_row], dw_l1);
+#pragma unroll
+    for (int s = 0; s < Tiles; ++s) {
+        const int tok = (tid + s * kThreads) / kVecK;
+        if (tok < tokens) {
+            if (x_ovf[s] != 0u) {
+                atomicOr(&tok_x_ovf[tok], 1u);
+                local_issue = true;
+            }
+            if (x_max_u[s] != 0u) atomicMax(&tok_x_max_u[tok], x_max_u[s]);
+            if (dx_l1[s] > 0.0f) {
+                atomicAdd(&tok_dx_l1[tok], dx_l1[s]);
+                local_issue = true;
+            }
+        }
+    }
 
 #pragma unroll
     for (int t = 0; t < Tiles; ++t) {
@@ -171,27 +232,27 @@ __device__ __forceinline__ void bf16_volta_qpn_body(
             partial[warp][(t * 8 + tok_idx) * 32 + qp * 8 + col_idx] = c[t][i];
         }
     }
-
-    const bool any_overflow = __syncthreads_or(bad_flag != 0u) != 0;
-    const bool x_has_normal = __syncthreads_or(max_x_u >= 0x3a80u) != 0;
-    const bool x_has_nz     = __syncthreads_or(max_x_u != 0u) != 0;
-    const bool all_fp32     = any_overflow || (x_has_nz && !x_has_normal);
+    const bool any_issue = __syncthreads_or(local_issue) != 0;
 
     for (int e = tid; e < tokens * 32; e += kThreads) {
-        const int local   = e & 31;
-        const int tok     = e >> 5;
-        const int row     = qpn_row<Paired>(int(blockIdx.x), local, p.rows);
-        const unsigned wm = row_w_max[local];
-        const bool row_fb = all_fp32 || (wm != 0u && wm < 0x3a80u);
+        const int local = e & 31;
+        const int tok   = e >> 5;
+        const int row   = qpn_row<Paired>(int(blockIdx.x), local, p.rows);
         if (row >= p.rows) {
             partial[0][e] = 0.0f;
-        } else if (__builtin_expect(row_fb, false)) {
-            partial[0][e] = dot_bf16_row_fp32(x + std::int64_t(tok) * p.k,
-                                              p.weight + std::int64_t(row) * p.k, p.k);
         } else {
             float val = 0.0f;
 #pragma unroll
             for (int w = 0; w < Warps; ++w) val += partial[w][e];
+            val *= (1.0f / 1024.0f);
+            if (__builtin_expect(
+                    any_issue && (tok_x_ovf[tok] != 0u || row_w_ovf[local] != 0u ||
+                                  bf16_holder_exceeds(val, tok_x_max_u[tok], tok_dx_l1[tok],
+                                                      row_w_max_u[local], row_dw_l1[local])),
+                    false)) {
+                val = dot_bf16_row_fp32(x + std::int64_t(tok) * p.k,
+                                        p.weight + std::int64_t(row) * p.k, p.k);
+            }
             partial[0][e] = val;
         }
     }
@@ -252,6 +313,12 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
                                     : kStageElems * int(sizeof(half));
 
     __shared__ __align__(16) unsigned char shared_raw[kSmemBytes];
+    __shared__ unsigned row_w_ovf[BM];
+    __shared__ unsigned row_w_max_u[BM];
+    __shared__ float row_dw_l1[BM];
+    __shared__ unsigned tok_x_ovf[BN];
+    __shared__ unsigned tok_x_max_u[BN];
+    __shared__ float tok_dx_l1[BN];
     half* w_s = reinterpret_cast<half*>(shared_raw);
     half* x_s = w_s + BM * kStride;
 
@@ -298,8 +365,9 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
     const auto* x_ptr  = x_ok ? (p.x + std::int64_t(token0 + x_tok) * p.k) : nullptr;
 
     const int k_tiles = (p.k + BK - 1) / BK;
-    unsigned bad_flag = 0u;
-    unsigned max_w_u = 0u, max_x_u = 0u;
+    unsigned w_ovf0 = 0u, w_ovf1 = 0u, x_ovf = 0u;
+    unsigned w_max0 = 0u, w_max1 = 0u, x_max = 0u;
+    float dw_l1_0 = 0.0f, dw_l1_1 = 0.0f, dx_l1 = 0.0f;
 
     const auto load_w = [&](const __nv_bfloat16* base, int k_off) -> uint4 {
         if (!base || k_off >= p.k) return uint4{0u, 0u, 0u, 0u};
@@ -310,31 +378,42 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
         return __ldg(reinterpret_cast<const uint4*>(base + k_off));
     };
 
-    const auto conv_store_w = [&](half* dst, uint4 raw, unsigned& max_u) {
+    const auto conv_store_w = [&](half* dst, uint4 raw, unsigned& ovf, unsigned& max_u,
+                                  float& err_l1) {
         const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
         __align__(16) half2 h[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const unsigned lo = words[j] & 0x7fffu, hi = (words[j] >> 16) & 0x7fffu;
-            const unsigned mx = max(lo, hi);
-            max_u             = max(max_u, mx);
-            if (mx >= 0x4480u) bad_flag = 1u;
             const float2 f = common::bf16x2_bits_to_float2(words[j]);
             h[j]           = __floats2half2_rn(f.x * 64.0f, f.y * 64.0f);
+            max_u          = max(max_u, max(lo, hi));
+            if (__builtin_expect(lo >= 0x4480u || hi >= 0x4480u, false)) {
+                ovf = 1u;
+            } else if (__builtin_expect((lo != 0u && lo < 0x3400u) || (hi != 0u && hi < 0x3400u),
+                                        false)) {
+                const float2 hf = __half22float2(h[j]);
+                err_l1 += fabsf(f.x - hf.x * (1.0f / 64.0f)) + fabsf(f.y - hf.y * (1.0f / 64.0f));
+            }
         }
         *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(h);
     };
-    const auto conv_store_x = [&](half* dst, uint4 raw, unsigned& max_u) {
+    const auto conv_store_x = [&](half* dst, uint4 raw) {
         const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
         __align__(16) half2 h[4];
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const unsigned lo = words[j] & 0x7fffu, hi = (words[j] >> 16) & 0x7fffu;
-            const unsigned mx = max(lo, hi);
-            max_u             = max(max_u, mx);
-            if (mx >= 0x4580u) bad_flag = 1u;
             const float2 f = common::bf16x2_bits_to_float2(words[j]);
             h[j]           = __floats2half2_rn(f.x * 16.0f, f.y * 16.0f);
+            x_max          = max(x_max, max(lo, hi));
+            if (__builtin_expect(lo >= 0x4580u || hi >= 0x4580u, false)) {
+                x_ovf = 1u;
+            } else if (__builtin_expect((lo != 0u && lo < 0x3500u) || (hi != 0u && hi < 0x3500u),
+                                        false)) {
+                const float2 hf = __half22float2(h[j]);
+                dx_l1 += fabsf(f.x - hf.x * (1.0f / 16.0f)) + fabsf(f.y - hf.y * (1.0f / 16.0f));
+            }
         }
         *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(h);
     };
@@ -347,9 +426,9 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
     float c[kWarpTilesM][kWarpTilesN][8]{};
 
     for (int kt = 0; kt < k_tiles; ++kt) {
-        conv_store_w(w_s + w_row0 * kStride + w_k0, rw0, max_w_u);
-        conv_store_w(w_s + w_row1 * kStride + w_k1, rw1, max_w_u);
-        conv_store_x(x_s + x_tok * kStride + x_k, rx0, max_x_u);
+        conv_store_w(w_s + w_row0 * kStride + w_k0, rw0, w_ovf0, w_max0, dw_l1_0);
+        conv_store_w(w_s + w_row1 * kStride + w_k1, rw1, w_ovf1, w_max1, dw_l1_1);
+        conv_store_x(x_s + x_tok * kStride + x_k, rx0);
         __syncthreads();
 
         // Prefetch next K-tile while Tensor Cores execute on SMEM.
@@ -379,6 +458,12 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
 #pragma unroll
                 for (int ni = 0; ni < kWarpTilesN; ++ni) {
                     volta_qpn_mma(c[mi][ni], av[ni].x, av[ni].y, bv[mi].x, bv[mi].y);
+                }
+            }
+#pragma unroll
+            for (int mi = 0; mi < kWarpTilesM; ++mi) {
+#pragma unroll
+                for (int ni = 0; ni < kWarpTilesN; ++ni) {
                     volta_qpn_mma(c[mi][ni], av[ni].z, av[ni].w, bv[mi].z, bv[mi].w);
                 }
             }
@@ -386,42 +471,45 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
         __syncthreads();
     }
 
-    // Check if the entire tile's weights or activations are tiny (underflow risk) or overflowed.
-    const bool any_overflow = __syncthreads_or(bad_flag != 0u) != 0;
-    const bool w_has_normal = __syncthreads_or(max_w_u >= 0x3780u) != 0;
-    const bool w_has_nz     = __syncthreads_or(max_w_u != 0u) != 0;
-    const bool x_has_normal = __syncthreads_or(max_x_u >= 0x3880u) != 0;
-    const bool x_has_nz     = __syncthreads_or(max_x_u != 0u) != 0;
-    const bool use_fp32     = any_overflow || (w_has_nz && !w_has_normal) || (x_has_nz && !x_has_normal);
-
-    if (__builtin_expect(use_fp32, false)) {
-        if constexpr (Paired) {
-            for (int e = tid; e < tokens * (BM / 2); e += kThreads) {
-                const int tok = e / (BM / 2);
-                const int rl  = e % (BM / 2);
-                const int row = m0_h + rl;
-                if (row < half_n) {
-                    const auto* xp = p.x + std::int64_t(token0 + tok) * p.k;
-                    const float g  = dot_bf16_row_fp32(xp, p.weight + std::int64_t(row) * p.k, p.k);
-                    const float u  = dot_bf16_row_fp32(
-                        xp, p.weight + std::int64_t(row + half_n) * p.k, p.k);
-                    epilogue.apply_pair(output, row, token0 + tok, g, u);
-                }
-            }
-        } else {
-            for (int e = tid; e < tokens * BM; e += kThreads) {
-                const int tok = e / BM;
-                const int rl  = e % BM;
-                const int row = m0 + rl;
-                if (row < p.rows) {
-                    const float v = dot_bf16_row_fp32(p.x + std::int64_t(token0 + tok) * p.k,
-                                                      p.weight + std::int64_t(row) * p.k, p.k);
-                    output.store(row, token0 + tok, epilogue.apply(row, token0 + tok, v));
-                }
-            }
-        }
-        return;
+    // Reduce per-row W and per-token X error stats across the 4 adjacent lanes sharing each row/tok.
+    const auto reduce4_or = [](unsigned v) {
+        v |= __shfl_xor_sync(0xffffffffu, v, 1);
+        v |= __shfl_xor_sync(0xffffffffu, v, 2);
+        return v;
+    };
+    const auto reduce4_max = [](unsigned v) {
+        v = max(v, __shfl_xor_sync(0xffffffffu, v, 1));
+        v = max(v, __shfl_xor_sync(0xffffffffu, v, 2));
+        return v;
+    };
+    const auto reduce4_sum = [](float v) {
+        v += __shfl_xor_sync(0xffffffffu, v, 1);
+        v += __shfl_xor_sync(0xffffffffu, v, 2);
+        return v;
+    };
+    w_ovf0  = reduce4_or(w_ovf0);
+    w_ovf1  = reduce4_or(w_ovf1);
+    x_ovf   = reduce4_or(x_ok ? x_ovf : 0u);
+    w_max0  = reduce4_max(w_max0);
+    w_max1  = reduce4_max(w_max1);
+    x_max   = reduce4_max(x_ok ? x_max : 0u);
+    dw_l1_0 = reduce4_sum(dw_l1_0);
+    dw_l1_1 = reduce4_sum(dw_l1_1);
+    dx_l1   = reduce4_sum(x_ok ? dx_l1 : 0.0f);
+    if ((lane & 3) == 0) {
+        row_w_ovf[w_row0]   = w_ovf0;
+        row_w_max_u[w_row0] = w_max0;
+        row_dw_l1[w_row0]   = dw_l1_0;
+        row_w_ovf[w_row1]   = w_ovf1;
+        row_w_max_u[w_row1] = w_max1;
+        row_dw_l1[w_row1]   = dw_l1_1;
+        tok_x_ovf[x_tok]    = x_ovf;
+        tok_x_max_u[x_tok]  = x_max;
+        tok_dx_l1[x_tok]    = dx_l1;
     }
+    const bool any_issue =
+        __syncthreads_or(w_ovf0 != 0u || w_ovf1 != 0u || x_ovf != 0u || dw_l1_0 > 0.0f ||
+                         dw_l1_1 > 0.0f || dx_l1 > 0.0f) != 0;
 
     if constexpr (Paired) {
         auto* out_s = reinterpret_cast<float*>(shared_raw);
@@ -445,8 +533,26 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
             const int rl  = e % (BM / 2);
             const int row = m0_h + rl;
             if (row < half_n) {
-                const float g = out_s[tok * BM + rl];
-                const float u = out_s[tok * BM + rl + BM / 2];
+                float g = out_s[tok * BM + rl];
+                float u = out_s[tok * BM + rl + BM / 2];
+                if (__builtin_expect(any_issue, false)) {
+                    const bool g_fb =
+                        tok_x_ovf[tok] != 0u || row_w_ovf[rl] != 0u ||
+                        bf16_holder_exceeds(g, tok_x_max_u[tok], tok_dx_l1[tok], row_w_max_u[rl],
+                                            row_dw_l1[rl]);
+                    const bool u_fb =
+                        tok_x_ovf[tok] != 0u || row_w_ovf[rl + BM / 2] != 0u ||
+                        bf16_holder_exceeds(u, tok_x_max_u[tok], tok_dx_l1[tok],
+                                            row_w_max_u[rl + BM / 2], row_dw_l1[rl + BM / 2]);
+                    if (g_fb) {
+                        g = dot_bf16_row_fp32(p.x + std::int64_t(token0 + tok) * p.k,
+                                              p.weight + std::int64_t(row) * p.k, p.k);
+                    }
+                    if (u_fb) {
+                        u = dot_bf16_row_fp32(p.x + std::int64_t(token0 + tok) * p.k,
+                                              p.weight + std::int64_t(row + half_n) * p.k, p.k);
+                    }
+                }
                 epilogue.apply_pair(output, row, token0 + tok, g, u);
             }
         }
@@ -464,7 +570,18 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
                     const int row     = m0 + local_r;
                     if (local_t < tokens && row < p.rows) {
                         const int tok = token0 + local_t;
-                        output.store(row, tok, epilogue.apply(row, tok, c[mi][ni][i] * (1.0f / 1024.0f)));
+                        float v       = c[mi][ni][i] * (1.0f / 1024.0f);
+                        if (__builtin_expect(
+                                any_issue &&
+                                    (tok_x_ovf[local_t] != 0u || row_w_ovf[local_r] != 0u ||
+                                     bf16_holder_exceeds(v, tok_x_max_u[local_t],
+                                                         tok_dx_l1[local_t], row_w_max_u[local_r],
+                                                         row_dw_l1[local_r])),
+                                false)) {
+                            v = dot_bf16_row_fp32(p.x + std::int64_t(tok) * p.k,
+                                                  p.weight + std::int64_t(row) * p.k, p.k);
+                        }
+                        output.store(row, tok, epilogue.apply(row, tok, v));
                     }
                 }
             }

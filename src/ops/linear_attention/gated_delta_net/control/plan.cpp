@@ -42,8 +42,12 @@ constexpr std::array kNormN96K5120{
     Route{2049, 4096, mma(128, 2)}, Route{4097, kLast, mma(128, 1)},
 };
 constexpr std::array kNormN64K2048{
+#if NINFER_TARGET_V100
+    Route{1, 16, mma(64, 16)}, Route{17, kLast, mma(32, 1)},
+#else
     Route{1, 127, mma(64, 16)},    Route{128, 1024, mma(64, 8)},   Route{1025, 2048, mma(64, 4)},
     Route{2049, 4096, mma(64, 2)}, Route{4097, kLast, mma(64, 1)},
+#endif
 };
 
 

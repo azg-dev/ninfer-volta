@@ -87,22 +87,29 @@ causal_conv1d_prefill_vec8_kernel(const __nv_bfloat16* __restrict__ x,
                                   const std::int64_t* source_offset = nullptr) {
     conv_state             = conv_history<Indexed>(conv_state, source_offset);
     const std::int64_t C8  = static_cast<std::int64_t>(C >> 3);
-    const std::int64_t vec = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    const std::int32_t t0  = static_cast<std::int32_t>(blockIdx.y) * kCausalConvPrefillTokenTile;
+    const std::int64_t vec = static_cast<std::int64_t>(blockIdx.y) * blockDim.x + threadIdx.x;
+    const std::int64_t t0  = static_cast<std::int64_t>(blockIdx.x) * kCausalConvPrefillTokenTile;
     if (vec >= C8 || t0 >= T) { return; }
 
-    const auto* x8     = reinterpret_cast<const uint4*>(x);
-    const auto* w8     = reinterpret_cast<const uint4*>(weight);
-    const auto* state8 = reinterpret_cast<const uint4*>(conv_state);
+    const auto* x8 = reinterpret_cast<const uint4*>(x);
+    const auto* w8 = reinterpret_cast<const uint4*>(weight);
 
     const uint4 w0 = __ldg(w8 + vec);
     const uint4 w1 = __ldg(w8 + C8 + vec);
     const uint4 w2 = __ldg(w8 + 2 * C8 + vec);
     const uint4 w3 = __ldg(w8 + 3 * C8 + vec);
 
-    auto load_x = [&](std::int32_t pos) -> uint4 {
-        if (pos >= 0) { return __ldg(x8 + static_cast<std::int64_t>(pos) * C8 + vec); }
-        return __ldg(state8 + static_cast<std::int64_t>(pos + 3) * C8 + vec);
+    auto load_x = [&](std::int64_t pos) -> uint4 {
+        if (pos >= 0) { return __ldg(x8 + pos * C8 + vec); }
+        const std::int64_t row_off = (pos + 3) * C8 + vec;
+        if constexpr (Indexed) {
+            // Indexed history records are only guaranteed 4-byte aligned (device-selected byte offset).
+            const auto* s4 = reinterpret_cast<const std::uint32_t*>(conv_state) + row_off * 4;
+            return make_uint4(__ldg(s4 + 0), __ldg(s4 + 1), __ldg(s4 + 2), __ldg(s4 + 3));
+        } else {
+            const auto* state8 = reinterpret_cast<const uint4*>(conv_state);
+            return __ldg(state8 + row_off);
+        }
     };
 
     uint4 x0 = load_x(t0 - 3);
@@ -110,9 +117,13 @@ causal_conv1d_prefill_vec8_kernel(const __nv_bfloat16* __restrict__ x,
     uint4 x2 = load_x(t0 - 1);
 
     const auto col        = out.column(vec);
-    const std::int32_t te = min(T, t0 + kCausalConvPrefillTokenTile);
+    const std::int64_t te64 =
+        (t0 + kCausalConvPrefillTokenTile < static_cast<std::int64_t>(T))
+            ? (t0 + kCausalConvPrefillTokenTile)
+            : static_cast<std::int64_t>(T);
+    const std::int32_t te = static_cast<std::int32_t>(te64);
 #pragma unroll 1
-    for (std::int32_t t = t0; t < te; ++t) {
+    for (std::int32_t t = static_cast<std::int32_t>(t0); t < te; ++t) {
         const uint4 x3             = __ldg(x8 + static_cast<std::int64_t>(t) * C8 + vec);
         const std::uint32_t w0b[4] = {w0.x, w0.y, w0.z, w0.w};
         const std::uint32_t w1b[4] = {w1.x, w1.y, w1.z, w1.w};

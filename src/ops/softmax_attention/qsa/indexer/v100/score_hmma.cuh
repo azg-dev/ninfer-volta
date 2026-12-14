@@ -24,33 +24,43 @@ inline constexpr std::size_t kIndexerV100HmmaSmemBytes =
     (std::size_t(kIndexerStageKeys<kIndexHeadDim>) + std::size_t(QueryTile) * kIndexHeads) *
     kIndexHeadDim * sizeof(half);
 
-__device__ __forceinline__ void indexer_v100_bf16x8_to_f16x8_scaled16(uint4 raw, half* dst,
-                                                                      unsigned& bad_flag,
-                                                                      unsigned& max_mag,
-                                                                      unsigned& any_tiny) {
+__device__ __forceinline__ void indexer_v100_bf16x8_to_f16x8_scaled16(
+    uint4 raw, half* dst, unsigned& ovf, unsigned& max_u, float& err_l1) {
     const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
     __align__(16) half2 h[4];
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const unsigned lo = words[j] & 0x7fffu;
         const unsigned hi = (words[j] >> 16) & 0x7fffu;
-        const unsigned mx = max(lo, hi);
-        max_mag           = max(max_mag, mx);
-        // Scale by 16 (2^4): exact in FP16 for nonzero BF16 in [2^-21, 2^12) = [0x3500, 0x4580).
-        if (mx >= 0x4580u) bad_flag = 1u;
-        if ((lo != 0u && lo < 0x3500u) || (hi != 0u && hi < 0x3500u)) any_tiny = 1u;
-        const float2 f = common::bf16x2_bits_to_float2(words[j]);
-        h[j]           = __floats2half2_rn(f.x * 16.0f, f.y * 16.0f);
+        const float2 f    = common::bf16x2_bits_to_float2(words[j]);
+        h[j]              = __floats2half2_rn(f.x * 16.0f, f.y * 16.0f);
+        max_u             = max(max_u, max(lo, hi));
+        if (__builtin_expect(lo >= 0x4580u || hi >= 0x4580u, false)) {
+            ovf = 1u;
+        } else if (__builtin_expect((lo != 0u && lo < 0x3500u) || (hi != 0u && hi < 0x3500u),
+                                    false)) {
+            const float2 hf = __half22float2(h[j]);
+            err_l1 += fabsf(f.x - hf.x * (1.0f / 16.0f)) + fabsf(f.y - hf.y * (1.0f / 16.0f));
+        }
     }
     common::store_vec(dst, *reinterpret_cast<const uint4*>(h));
 }
 
+template <bool Vector>
 __device__ __forceinline__ float indexer_v100_fp32_score(const __nv_bfloat16* q_tok,
                                                          const __nv_bfloat16* k_row) {
     float dot[kIndexHeads]{};
 #pragma unroll 1
     for (int d = 0; d < kIndexHeadDim; d += 8) {
-        const uint4 kv = common::load_ldg<uint4>(k_row + d);
+        uint4 kv;
+        if constexpr (Vector) {
+            kv = common::load_ldg<uint4>(k_row + d);
+        } else {
+            alignas(16) __nv_bfloat16 tmp[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j) tmp[j] = __ldg(k_row + d + j);
+            kv = common::load_vec<uint4>(tmp);
+        }
         const float2 k0 = common::bf16x2_bits_to_float2(kv.x);
         const float2 k1 = common::bf16x2_bits_to_float2(kv.y);
         const float2 k2 = common::bf16x2_bits_to_float2(kv.z);
@@ -108,6 +118,14 @@ indexer_score_tile_v100_hmma(const Arguments& a, int b, int start, int first_key
     half* k_s = smem_base;
     half* q_s = smem_base + KeyTile * kIndexHeadDim;
 
+    __shared__ unsigned q_ovf[QueryTile];
+    __shared__ unsigned q_max_u[QueryTile][kIndexHeads];
+    __shared__ float q_dx_l1[QueryTile][kIndexHeads];
+    __shared__ unsigned k_ovf[KeyTile];
+    __shared__ unsigned k_max_u[KeyTile];
+    __shared__ float k_dx_l1[KeyTile];
+    __shared__ unsigned fb_mask[QueryTile][KeyTile / 32];
+
     const int tid  = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -133,13 +151,21 @@ indexer_score_tile_v100_hmma(const Arguments& a, int b, int start, int first_key
         }
         const int seg_queries = end - q0;
 
-        // 1. Stage Q [seg_queries * 4, 128] BF16 -> scaled FP16 into q_s once per segment.
-        unsigned q_bad = 0u, q_max = 0u, q_tiny = 0u;
+        for (int i = tid; i < QueryTile; i += Threads) q_ovf[i] = 0u;
+        for (int i = tid; i < QueryTile * kIndexHeads; i += Threads) {
+            q_max_u[i >> 2][i & 3] = 0u;
+            q_dx_l1[i >> 2][i & 3] = 0.0f;
+        }
+        __syncthreads();
+
+        // 1. Stage Q [seg_queries * 4, 128] BF16 -> scaled FP16 into q_s with per-head Hölder stats.
+        bool q_local_issue       = false;
         const int total_q_chunks = QueryTile * kIndexHeads * Chunks;
         for (int i = tid; i < total_q_chunks; i += Threads) {
             const int q_row = i / Chunks;
             const int chunk = i % Chunks;
             const int t_rel = q_row >> 2;
+            const int head  = q_row & 3;
             const int t     = q0 + t_rel;
             uint4 raw{0u, 0u, 0u, 0u};
             if (t_rel < seg_queries) {
@@ -147,18 +173,26 @@ indexer_score_tile_v100_hmma(const Arguments& a, int b, int start, int first_key
                 const int lim  = (a.positions[a.column(slot)] + 1) / 4;
                 if (lim > kIndexerSelected) {
                     const auto* src = a.query + a.column(slot) * kIndexHeads * kIndexHeadDim +
-                                      (q_row & 3) * kIndexHeadDim + chunk * 8;
+                                      head * kIndexHeadDim + chunk * 8;
                     raw = common::load_ldg<uint4>(src);
                 }
             }
             const int swz = indexer_v100_swizzle_chunk(q_row, chunk);
-            indexer_v100_bf16x8_to_f16x8_scaled16(raw, q_s + q_row * kIndexHeadDim + swz * 8,
-                                                  q_bad, q_max, q_tiny);
+            unsigned ovf = 0u, max_u = 0u;
+            float err_l1 = 0.0f;
+            indexer_v100_bf16x8_to_f16x8_scaled16(raw, q_s + q_row * kIndexHeadDim + swz * 8, ovf,
+                                                  max_u, err_l1);
+            if (max_u != 0u) atomicMax(&q_max_u[t_rel][head], max_u);
+            if (ovf != 0u) {
+                atomicOr(&q_ovf[t_rel], 1u);
+                q_local_issue = true;
+            }
+            if (err_l1 > 0.0f) {
+                atomicAdd(&q_dx_l1[t_rel][head], err_l1);
+                q_local_issue = true;
+            }
         }
-        const bool q_overflow = __syncthreads_or(q_bad != 0u) != 0;
-        const bool q_has_tiny = __syncthreads_or(q_tiny != 0u) != 0;
-        const bool q_has_norm = __syncthreads_or(q_max >= 0x3d00u) != 0;
-        const bool q_fallback = q_overflow || (q_has_tiny && !q_has_norm);
+        const bool q_any_issue = __syncthreads_or(q_local_issue) != 0;
 
         // Precompute per-warp token slots and causal limits once per segment.
         int w_slot[WarpQPairs];
@@ -187,7 +221,7 @@ indexer_score_tile_v100_hmma(const Arguments& a, int b, int start, int first_key
                     if constexpr (Vector) {
                         buf[u] = common::load_ldg<uint4>(src);
                     } else {
-                        __nv_bfloat16 tmp[8];
+                        alignas(16) __nv_bfloat16 tmp[8];
 #pragma unroll
                         for (int j = 0; j < 8; ++j) tmp[j] = src[j];
                         buf[u] = common::load_vec<uint4>(tmp);
@@ -202,40 +236,46 @@ indexer_score_tile_v100_hmma(const Arguments& a, int b, int start, int first_key
 
 #pragma unroll 1
         for (int g0 = first_key; g0 < length; g0 += key_stride) {
-            // Convert prefetched K-tile into k_s with range check.
-            unsigned k_bad = 0u, k_max = 0u, k_tiny = 0u;
+            if (tid < KeyTile) {
+                k_ovf[tid]   = 0u;
+                k_max_u[tid] = 0u;
+                k_dx_l1[tid] = 0.0f;
+            }
+            for (int i = tid; i < QueryTile * (KeyTile / 32); i += Threads) {
+                fb_mask[i >> 1][i & 1] = 0u;
+            }
+            __syncthreads();
+
+            // Convert prefetched K-tile into k_s with per-key Hölder stats.
+            bool k_local_issue = false;
 #pragma unroll
             for (int u = 0; u < KLoadPerThr; ++u) {
                 const int i     = tid + u * Threads;
                 const int row   = i / Chunks;
                 const int chunk = i % Chunks;
                 const int swz   = indexer_v100_swizzle_chunk(row, chunk);
+                unsigned ovf = 0u, max_u = 0u;
+                float err_l1 = 0.0f;
                 indexer_v100_bf16x8_to_f16x8_scaled16(
-                    k_reg[u], k_s + row * kIndexHeadDim + swz * 8, k_bad, k_max, k_tiny);
+                    k_reg[u], k_s + row * kIndexHeadDim + swz * 8, ovf, max_u, err_l1);
+                if (max_u != 0u) atomicMax(&k_max_u[row], max_u);
+                if (ovf != 0u) {
+                    atomicOr(&k_ovf[row], 1u);
+                    k_local_issue = true;
+                }
+                if (err_l1 > 0.0f) {
+                    atomicAdd(&k_dx_l1[row], err_l1);
+                    k_local_issue = true;
+                }
             }
-            const bool k_overflow = __syncthreads_or(k_bad != 0u) != 0;
-            const bool k_has_tiny = __syncthreads_or(k_tiny != 0u) != 0;
-            const bool k_has_norm = __syncthreads_or(k_max >= 0x3d00u) != 0;
-            const bool use_fp32   = q_fallback || k_overflow || (k_has_tiny && !k_has_norm);
+            const bool any_issue = (__syncthreads_or(k_local_issue) != 0) || q_any_issue;
 
             // Prefetch next K-tile into registers while Tensor Cores execute on k_s.
             const int next_g0 = g0 + key_stride;
             if (next_g0 < length) load_k_regs(next_g0, k_reg);
 
-            if (__builtin_expect(use_fp32, false)) {
-                const int k_count = min(KeyTile, length - g0);
-                for (int idx = tid; idx < seg_queries * k_count; idx += Threads) {
-                    const int t_rel = idx / k_count;
-                    const int g_rel = idx - t_rel * k_count;
-                    const int slot  = b * a.width + q0 + t_rel;
-                    const int lim   = (a.positions[a.column(slot)] + 1) / 4;
-                    const int g     = g0 + g_rel;
-                    if (lim > kIndexerSelected && g < lim) {
-                        const auto* q_tok = a.query + a.column(slot) * kIndexHeads * kIndexHeadDim;
-                        store(slot, g, indexer_v100_fp32_score(q_tok, a.key(segment, g)));
-                    }
-                }
-            } else if (hmma_active) {
+            bool local_fb = false;
+            if (hmma_active) {
                 float acc[WarpQPairs][WarpKeyHalves][8]{};
 #pragma unroll 1
                 for (int chunk = 0; chunk < Chunks; ++chunk) {
@@ -264,29 +304,94 @@ indexer_score_tile_v100_hmma(const Arguments& a, int b, int start, int first_key
                 }
 
                 // 4-head ReLU reduction: pair (p0, p1) in same lane gives 2 heads; xor-1 gives 4.
-                const int col_base = lane & 2;
+                const int col_base      = lane & 2;
+                constexpr float kInv256 = 1.0f / 256.0f;
+                const auto check_need_fb = [&](int t_rel, int g_rel, float out_val, float max_d) {
+                    if (q_ovf[t_rel] != 0u || k_ovf[g_rel] != 0u) return true;
+                    const float km    = __uint_as_float(k_max_u[g_rel] << 16);
+                    const float kl1   = k_dx_l1[g_rel];
+                    float total_bound = 0.0f;
+#pragma unroll
+                    for (int h = 0; h < kIndexHeads; ++h) {
+                        const float ql1 = q_dx_l1[t_rel][h];
+                        if (ql1 > 0.0f || kl1 > 0.0f) {
+                            const float qm = __uint_as_float(q_max_u[t_rel][h] << 16);
+                            total_bound += 2.0f * (ql1 * km + qm * kl1);
+                        }
+                    }
+                    if (total_bound <= 0.0f) return false;
+                    return !isfinite(total_bound) ||
+                           (out_val > 0.0f ? (total_bound > 1e-7f * out_val)
+                                           : (max_d * kInv256 + total_bound > 0.0f));
+                };
 #pragma unroll
                 for (int qi = 0; qi < WarpQPairs; ++qi) {
-                    const int slot = w_slot[qi];
-                    const int lim  = w_limit[qi];
+                    const int slot  = w_slot[qi];
+                    const int lim   = w_limit[qi];
+                    const int t_rel = (warp_qp0 + qi) * 2 + tok_lane;
 #pragma unroll
                     for (int kh = 0; kh < WarpKeyHalves; ++kh) {
-                        const int g_base  = g0 + (warp_kh0 + kh) * 32 + qp * 8 + col_base;
+                        const int g_rel0    = (warp_kh0 + kh) * 32 + qp * 8 + col_base;
                         const float (&d)[8] = acc[qi][kh];
-                        float s0 = fmaxf(d[0], 0.0f) + fmaxf(d[2], 0.0f);
-                        float s1 = fmaxf(d[1], 0.0f) + fmaxf(d[3], 0.0f);
-                        float s4 = fmaxf(d[4], 0.0f) + fmaxf(d[6], 0.0f);
-                        float s5 = fmaxf(d[5], 0.0f) + fmaxf(d[7], 0.0f);
+                        float s0            = fmaxf(d[0], 0.0f) + fmaxf(d[2], 0.0f);
+                        float s1            = fmaxf(d[1], 0.0f) + fmaxf(d[3], 0.0f);
+                        float s4            = fmaxf(d[4], 0.0f) + fmaxf(d[6], 0.0f);
+                        float s5            = fmaxf(d[5], 0.0f) + fmaxf(d[7], 0.0f);
                         s0 += __shfl_xor_sync(0xffffffffu, s0, 1);
                         s1 += __shfl_xor_sync(0xffffffffu, s1, 1);
                         s4 += __shfl_xor_sync(0xffffffffu, s4, 1);
                         s5 += __shfl_xor_sync(0xffffffffu, s5, 1);
-                        if ((lane & 1) == 0 && lim > 0) {
-                            constexpr float kInv256 = 1.0f / 256.0f;
-                            if (g_base + 0 < lim) store(slot, g_base + 0, s0 * kInv256);
-                            if (g_base + 1 < lim) store(slot, g_base + 1, s1 * kInv256);
-                            if (g_base + 4 < lim) store(slot, g_base + 4, s4 * kInv256);
-                            if (g_base + 5 < lim) store(slot, g_base + 5, s5 * kInv256);
+                        if (__builtin_expect(!any_issue, true)) {
+                            if ((lane & 1) == 0 && lim > 0) {
+                                const int g_base = g0 + g_rel0;
+                                if (g_base + 0 < lim) store(slot, g_base + 0, s0 * kInv256);
+                                if (g_base + 1 < lim) store(slot, g_base + 1, s1 * kInv256);
+                                if (g_base + 4 < lim) store(slot, g_base + 4, s4 * kInv256);
+                                if (g_base + 5 < lim) store(slot, g_base + 5, s5 * kInv256);
+                            }
+                        } else {
+                            float m0 = fmaxf(d[0], d[2]);
+                            float m1 = fmaxf(d[1], d[3]);
+                            float m4 = fmaxf(d[4], d[6]);
+                            float m5 = fmaxf(d[5], d[7]);
+                            m0       = fmaxf(m0, __shfl_xor_sync(0xffffffffu, m0, 1));
+                            m1       = fmaxf(m1, __shfl_xor_sync(0xffffffffu, m1, 1));
+                            m4       = fmaxf(m4, __shfl_xor_sync(0xffffffffu, m4, 1));
+                            m5       = fmaxf(m5, __shfl_xor_sync(0xffffffffu, m5, 1));
+                            if ((lane & 1) == 0 && lim > 0) {
+                                const auto emit_or_mark = [&](int off, float sv, float mv) {
+                                    const int g_rel = g_rel0 + off;
+                                    const int g     = g0 + g_rel;
+                                    if (g >= lim) return;
+                                    const float out_val = sv * kInv256;
+                                    if (check_need_fb(t_rel, g_rel, out_val, mv)) {
+                                        atomicOr(&fb_mask[t_rel][g_rel >> 5], 1u << (g_rel & 31));
+                                        local_fb = true;
+                                    } else {
+                                        store(slot, g, out_val);
+                                    }
+                                };
+                                emit_or_mark(0, s0, m0);
+                                emit_or_mark(1, s1, m1);
+                                emit_or_mark(4, s4, m4);
+                                emit_or_mark(5, s5, m5);
+                            }
+                        }
+                    }
+                }
+            }
+            if (__builtin_expect(any_issue, false)) {
+                if (__syncthreads_or(local_fb) != 0) {
+                    const int k_count = min(KeyTile, length - g0);
+                    for (int idx = tid; idx < seg_queries * k_count; idx += Threads) {
+                        const int t_rel = idx / k_count;
+                        const int g_rel = idx - t_rel * k_count;
+                        if (((fb_mask[t_rel][g_rel >> 5] >> (g_rel & 31)) & 1u) != 0u) {
+                            const int slot = b * a.width + q0 + t_rel;
+                            const auto* q_tok =
+                                a.query + a.column(slot) * kIndexHeads * kIndexHeadDim;
+                            store(slot, g0 + g_rel,
+                                  indexer_v100_fp32_score<Vector>(q_tok, a.key(segment, g0 + g_rel)));
                         }
                     }
                 }

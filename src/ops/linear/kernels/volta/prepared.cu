@@ -237,7 +237,9 @@ void volta_linear_add(const Tensor& x, const Weight& w, Tensor& out, VoltaLinear
     }
 }
 
-void volta_warmup_cublas() { volta_warmup_cublas_impl(); }
+bool volta_cublas_prepare(cudaStream_t stream) { return volta_cublas_prepare_impl(stream); }
+
+void volta_release_cublas(int dev) { volta_release_cublas_impl(dev); }
 
 bool volta_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t c_type, int m,
                           int n, int k, float alpha, cudaStream_t stream) {

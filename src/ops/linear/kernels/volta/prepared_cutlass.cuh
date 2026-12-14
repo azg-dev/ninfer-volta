@@ -311,18 +311,53 @@ inline VoltaDeviceCublasSlot& volta_cublas_slot(int dev) {
     return slots[dev];
 }
 
-inline void volta_warmup_cublas_impl() {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return;
-    auto& slot = volta_cublas_slot(dev);
-    std::lock_guard<std::mutex> lock(slot.mu);
+inline bool volta_ensure_cublas_locked(VoltaDeviceCublasSlot& slot, cudaStream_t stream) {
     if (!slot.handle) {
-        if (cublasCreate(&slot.handle) == CUBLAS_STATUS_SUCCESS) {
-            (void)cublasSetMathMode(slot.handle, CUBLAS_TENSOR_OP_MATH);
-        } else {
+        if (cublasCreate(&slot.handle) != CUBLAS_STATUS_SUCCESS) {
             slot.handle = nullptr;
+            return false;
+        }
+        (void)cublasSetMathMode(slot.handle, CUBLAS_TENSOR_OP_MATH);
+    }
+    if (cublasSetStream(slot.handle, stream) != CUBLAS_STATUS_SUCCESS ||
+        cublasSetWorkspace(slot.handle, nullptr, 0) != CUBLAS_STATUS_SUCCESS) {
+        // Recover cleanly if a previous CUDA context on this device ordinal was reset.
+        (void)cublasDestroy(slot.handle);
+        slot.handle = nullptr;
+        if (cublasCreate(&slot.handle) != CUBLAS_STATUS_SUCCESS) {
+            slot.handle = nullptr;
+            return false;
+        }
+        (void)cublasSetMathMode(slot.handle, CUBLAS_TENSOR_OP_MATH);
+        if (cublasSetStream(slot.handle, stream) != CUBLAS_STATUS_SUCCESS ||
+            cublasSetWorkspace(slot.handle, nullptr, 0) != CUBLAS_STATUS_SUCCESS) {
+            (void)cublasDestroy(slot.handle);
+            slot.handle = nullptr;
+            return false;
         }
     }
+    return true;
+}
+
+inline void volta_release_cublas_impl(int dev) {
+    if (dev < 0 || dev >= 16) return;
+    auto& slot = volta_cublas_slot(dev);
+    std::lock_guard<std::mutex> lock(slot.mu);
+    if (slot.handle) {
+        (void)cublasDestroy(slot.handle);
+        slot.handle = nullptr;
+    }
+}
+
+inline bool volta_cublas_prepare_impl(cudaStream_t stream) {
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap) != cudaSuccess || cap != cudaStreamCaptureStatusNone)
+        return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    auto& slot = volta_cublas_slot(dev);
+    std::lock_guard<std::mutex> lock(slot.mu);
+    return volta_ensure_cublas_locked(slot, stream);
 }
 
 inline bool volta_cublas_gemm_tn_impl(const half* a, const half* b, void* c, cudaDataType_t c_type,
@@ -336,15 +371,7 @@ inline bool volta_cublas_gemm_tn_impl(const half* a, const half* b, void* c, cud
 
     auto& slot = volta_cublas_slot(dev);
     std::lock_guard<std::mutex> lock(slot.mu);
-    if (!slot.handle) {
-        if (cublasCreate(&slot.handle) != CUBLAS_STATUS_SUCCESS) {
-            slot.handle = nullptr;
-            return false;
-        }
-        (void)cublasSetMathMode(slot.handle, CUBLAS_TENSOR_OP_MATH);
-    }
-    if (cublasSetStream(slot.handle, stream) != CUBLAS_STATUS_SUCCESS) return false;
-    if (cublasSetWorkspace(slot.handle, nullptr, 0) != CUBLAS_STATUS_SUCCESS) return false;
+    if (!volta_ensure_cublas_locked(slot, stream)) return false;
 
     const float zero  = 0.0f;
     cublasStatus_t st = cublasGemmEx(slot.handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, a,
