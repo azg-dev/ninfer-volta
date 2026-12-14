@@ -499,48 +499,107 @@ __launch_bounds__(Warps * 32, 1) __global__ void sparse_gqa_volta_hmma_kernel(
     }
 }
 
-// ---------- Volta Native HMMA.884 BlockUnion (8 queries sharing KV loads & dequant) ----------
+// ---------- Volta Native HMMA.884 4-Query Quad BlockUnion (3 CTAs/SM, 0% fallback, Gray-code sort) ----------
 
+__device__ __forceinline__ void volta_qpn_mma_rr(float (&d)[8], unsigned a0, unsigned a1,
+                                                 unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m8n8k4.row.row.f32.f16.f16.f32 "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
+                 "{%0,%1,%2,%3,%4,%5,%6,%7};"
+                 : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3]), "+f"(d[4]), "+f"(d[5]),
+                   "+f"(d[6]), "+f"(d[7])
+                 : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
+}
+
+// Branchless FP8 E4M3 quad -> 2x FP16 pairs scaled by 2^-8 (exact for all finite E4M3 codes).
+__device__ __forceinline__ void fp8_u32_to_half2_u32(unsigned word, unsigned& h0, unsigned& h1) {
+    const unsigned b01 = __byte_perm(word, 0u, 0x4140);
+    const unsigned b23 = __byte_perm(word, 0u, 0x4342);
+    h0                 = ((b01 & 0x00800080u) << 8) | ((b01 & 0x007f007fu) << 7);
+    h1                 = ((b23 & 0x00800080u) << 8) | ((b23 & 0x007f007fu) << 7);
+}
+
+__device__ __forceinline__ float ue8m0_k_scale_256(std::uint8_t code) {
+    if (code == 255u) return CUDART_NAN_F;
+    if (code <= 246u) return __uint_as_float(unsigned(int(code) + 8) << 23);
+    return ldexpf(1.0f, int(code) - 119);
+}
+
+// One CTA (128 threads = 4 warps) per 4-query sub-tile:
+// - 4 queries x 513 blocks = 2052 max <= UnionTile::sub_capacity (2052) -> 0% overflow fallback.
+// - Gray-code 15-bucket counting sort groups identical 4-bit membership masks consecutively so
+//   inactive warps skip QK+softmax+PV completely in qsa_volta_hmma_quad_kernel.
 template <bool Ragged>
-__global__ void classify_tiles_volta(
-    const __grid_constant__ SparseGqaKernelArguments<GeometryQ16, Ragged> a, int queries,
-    int limit) {
-    const int tid = threadIdx.x, m = tid / 32, lane = tid % 32;
-    const int offset = blockIdx.x * UnionTile::queries;
-    const int n      = min(UnionTile::queries, queries - offset);
-    const auto first = a.begin + offset;
-    auto& tile       = a.union_tiles[blockIdx.x];
-    if (!a.same_segment(first, first + n)) {
-        if (!tid) tile.count = UnionTile::fallback;
+__launch_bounds__(128, 2) __global__ void classify_tiles_quad_volta(
+    const __grid_constant__ SparseGqaKernelArguments<GeometryQ16, Ragged> a, int queries) {
+    const int tid          = int(threadIdx.x);
+    const int m            = tid >> 5; // 0..3
+    const int lane         = tid & 31;
+    const int group        = int(blockIdx.x) >> 1;
+    const int half         = int(blockIdx.x) & 1;
+    const int group_offset = a.union_start(group);
+    const int group_n =
+        min(UnionTile::queries,
+            a.union_rows() ? a.tokens - group_offset % a.tokens : queries - group_offset);
+    const int sub_offset = group_offset + half * 4;
+    const int sub_n      = max(0, min(4, group_n - half * 4));
+    auto& tile           = a.union_tiles[group];
+
+    if (half == 0 && tid == 0) tile.count = UnionTile::sub4;
+    if (sub_n == 0) {
+        if (tid == 0) {
+            tile.sub_count[half] = 0;
+            tile.sub_live[half]  = 0u;
+        }
         return;
     }
-    const auto q        = first + m;
-    const auto work     = m < n ? a.work(q) : SparseGqaWork{};
-    const unsigned live = __syncthreads_or(work.size > 0);
-    if (!live) {
-        if (!tid) {
-            tile.count = 0;
-            tile.live  = 0;
+
+    const auto first = a.begin + sub_offset;
+    if (!a.same_segment(first, first + sub_n)) {
+        if (tid == 0) {
+            tile.sub_count[half] = UnionTile::fallback;
+            tile.sub_live[half]  = 0u;
+        }
+        return;
+    }
+
+    const auto q    = first + m;
+    const auto work = m < sub_n ? a.work(q) : SparseGqaWork{};
+
+    constexpr int slots = 4096;
+    __shared__ int ids[slots];
+    __shared__ unsigned masks[slots];
+    __shared__ int cls[16];
+    __shared__ unsigned s_active;
+
+    if (tid == 0) s_active = 0u;
+    __syncthreads();
+    if (lane == 0 && work.size > 0) atomicOr(&s_active, 1u << m);
+    __syncthreads();
+
+    const unsigned active = s_active;
+    if (!active) {
+        if (tid == 0) {
+            tile.sub_count[half] = 0;
+            tile.sub_live[half]  = 0u;
         }
         return;
     }
     if (__syncthreads_and(work.count == work.complete && work.size <= 2048)) {
-        if (!tid) tile.count = UnionTile::dense;
+        if (tid == 0) {
+            tile.sub_count[half] = UnionTile::dense;
+            tile.sub_live[half]  = active;
+        }
         return;
     }
-    constexpr int slots = 2048;
-    __shared__ int ids[slots], used, written;
-    __shared__ unsigned masks[slots], active;
-    for (int i = tid; i < slots; i += blockDim.x) {
+
+    for (int i = tid; i < slots; i += 128) {
         ids[i]   = -1;
-        masks[i] = 0;
+        masks[i] = 0u;
     }
-    if (!tid) {
-        used = written = 0;
-        active         = 0;
-    }
+    if (tid < 16) cls[tid] = 0;
     __syncthreads();
-    if (!lane && work.size) atomicOr(&active, 1u << m);
+
     const int tail = work.size % 4;
     for (int base = 0; base < 513; base += 32) {
         const int i = base + lane;
@@ -550,228 +609,562 @@ __global__ void classify_tiles_volta(
                                                          : a.ids[q * 512 + i];
             const unsigned mask =
                 (0x01010101u << m) & (i == work.count ? ~0u >> ((4 - tail) * 8) : ~0u);
-            unsigned slot = (unsigned(id) * 2654435761u) >> 21;
+            unsigned slot = (unsigned(id) * 2654435761u) >> 20;
             for (;;) {
                 const int prior = atomicCAS(&ids[slot], -1, id);
                 if (prior == -1 || prior == id) {
-                    if (prior == -1) atomicAdd(&used, 1);
                     atomicOr(&masks[slot], mask);
                     break;
                 }
-                slot = (slot + 1) % slots;
+                slot = (slot + 1u) & (slots - 1u);
             }
         }
-        __syncthreads();
-        if (used > limit) {
-            if (!tid) tile.count = UnionTile::fallback;
-            return;
+    }
+    __syncthreads();
+
+    // Pass 1: count blocks per 4-bit membership class (1..15).
+    for (int i = tid; i < slots; i += 128) {
+        const int id        = ids[i];
+        const unsigned m4w  = id >= 0 ? masks[i] : 0u;
+        const int c         = id >= 0 ? int((m4w | (m4w >> 8) | (m4w >> 16) | (m4w >> 24)) & 0xfu) : 0;
+        const unsigned same = __match_any_sync(0xffffffffu, c);
+        if (c > 0 && (same & ((1u << lane) - 1u)) == 0u) atomicAdd(&cls[c], __popc(same));
+    }
+    __syncthreads();
+
+    // Gray-code exclusive prefix sum across the 15 non-empty 4-bit classes.
+    if (tid == 0) {
+        constexpr unsigned long long kGrayMasks = 0x89BAEFDC4576231ULL;
+        int start                               = 0;
+#pragma unroll 1
+        for (int g = 0; g < 15; ++g) {
+            const int c   = int((kGrayMasks >> (4 * g)) & 15ULL);
+            const int cnt = cls[c];
+            cls[c]        = start;
+            start += cnt;
         }
-        __syncthreads();
+        tile.sub_count[half] = start;
+        tile.sub_live[half]  = active;
     }
-    for (int i = tid; i < slots; i += blockDim.x) {
-        const unsigned occupied = __ballot_sync(~0u, ids[i] >= 0);
-        int base                = 0;
-        if (!lane && occupied) base = atomicAdd(&written, __popc(occupied));
-        base = __shfl_sync(~0u, base, 0);
-        if (ids[i] >= 0)
-            tile.blocks[base + __popc(occupied & ((1u << lane) - 1u))] = {ids[i], masks[i]};
-    }
-    if (!tid) {
-        tile.count = used;
-        tile.live  = active;
+    __syncthreads();
+
+    // Pass 2: scatter into Gray-ordered sub-tile block list.
+    auto* out_blocks = tile.blocks + half * UnionTile::sub_capacity;
+    for (int i = tid; i < slots; i += 128) {
+        const int id          = ids[i];
+        const unsigned m4w    = id >= 0 ? masks[i] : 0u;
+        const int c           = id >= 0 ? int((m4w | (m4w >> 8) | (m4w >> 16) | (m4w >> 24)) & 0xfu) : 0;
+        const unsigned same   = __match_any_sync(0xffffffffu, c);
+        const int leader      = int(__ffs(same) - 1);
+        int base              = 0;
+        if (c > 0 && lane == leader) base = atomicAdd(&cls[c], __popc(same));
+        base = __shfl_sync(0xffffffffu, base, leader);
+        if (c > 0) {
+            const int dst   = base + __popc(same & ((1u << lane) - 1u));
+            out_blocks[dst] = {id, m4w};
+        }
     }
 }
 
-struct VoltaUnionStorage {
-    static constexpr int N        = 32;
-    static constexpr int Warps    = 8;
-    static constexpr int VTStride = N + 8;
-    alignas(16) std::uint16_t q[Warps * 8 * 256];
-    union {
-        alignas(16) std::uint16_t k[N * 256];
-        alignas(16) std::uint16_t vt[256 * VTStride];
-    };
-    alignas(16) half p[Warps][8][N + 8];
-    std::int64_t addr_k[N / 4];
-    std::int64_t addr_v[N / 4];
-    std::int64_t addr_ks[N / 4];
-    std::int64_t addr_vs[N / 4];
-    unsigned mask[N / 4];
+struct VoltaQuadStorage {
+    static constexpr int N     = 16;
+    static constexpr int Warps = 4;
+    static constexpr int KvLd  = 272; // 256 FP8 bytes + 16B pad (bank-conflict-free)
+    alignas(16) std::uint16_t q[Warps * 8 * 256];      // 16,384 B
+    alignas(16) std::uint8_t bufK[N * KvLd];           //  4,352 B
+    alignas(16) std::uint8_t bufV[N * KvLd];           //  4,352 B
+    alignas(16) unsigned sp16[Warps * 8 * 8];          //  1,024 B
+    alignas(16) float ks[N][2];                        //    128 B
+    alignas(16) std::uint8_t vs_raw[2][2][N];          //     64 B ([buf][group][key])
+    alignas(16) std::int64_t addr_k[N / 4];            //     32 B
+    alignas(16) std::int64_t addr_v[N / 4];            //     32 B
+    alignas(16) std::int64_t addr_ks[N / 4];           //     32 B
+    alignas(16) std::int64_t addr_vs[N / 4];           //     32 B
+    alignas(16) unsigned tile_mask[N / 4];             //     16 B
+    alignas(16) unsigned valid_mask[Warps];            //     16 B
+    alignas(16) int pos[Warps];                        //     16 B
+    alignas(16) unsigned row_present;                  //      4 B
 };
 
-template <bool Dense, bool Vector, bool Ragged>
-__launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_kernel(
-    const __grid_constant__ SparseGqaKernelArguments<GeometryQ16, Ragged> a, int queries) {
-    constexpr int N        = VoltaUnionStorage::N;
-    constexpr int Warps    = VoltaUnionStorage::Warps;
-    constexpr int VTStride = VoltaUnionStorage::VTStride;
-    constexpr int ChunkMask = (N / 8) - 1;
-    extern __shared__ __align__(16) unsigned char smem[];
-    auto& s = *reinterpret_cast<VoltaUnionStorage*>(smem);
+template <bool Ragged>
+__device__ __forceinline__ void store_quad_direct(
+    const SparseGqaKernelArguments<GeometryQ16, Ragged>& a, std::int64_t q, int first_head,
+    const float (&acc)[8][8], const float (&inv)[2], int m0, int m1, int qp, int k_half, int lane) {
+    const int h0 = first_head + m0;
+    const int h1 = first_head + m1;
+    const int c0 = qp * 64 + (lane & 2);
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const int d0 = c0 + (b ^ k_half) * 8;
+        const int d4 = d0 + 4;
+        sparse_gqa_store(a, q, h0, d0, acc[b][0] * inv[0], acc[b][1] * inv[0]);
+        sparse_gqa_store(a, q, h0, d4, acc[b][4] * inv[0], acc[b][5] * inv[0]);
+        sparse_gqa_store(a, q, h1, d0, acc[b][2] * inv[1], acc[b][3] * inv[1]);
+        sparse_gqa_store(a, q, h1, d4, acc[b][6] * inv[1], acc[b][7] * inv[1]);
+    }
+}
 
-    const int group = (queries + 7) / 8 - 1 - int(blockIdx.x);
-    const int head  = int(blockIdx.z);
-    const int count = a.union_tiles[group].count;
+template <bool Ragged>
+__device__ __forceinline__ void store_quad_partial(
+    const SparseGqaKernelArguments<GeometryQ16, Ragged>& a, std::int64_t q, int split,
+    int first_head, const float (&acc)[8][8], float unscale, const float (&maximum)[2],
+    const float (&sum)[2], int m0, int m1, int qp, int k_half, int lane) {
+    const auto r0 = a.partial_row(q, split, first_head + m0);
+    const auto r1 = a.partial_row(q, split, first_head + m1);
+    const int c0  = qp * 64 + (lane & 2);
+    if (qp == 0 && (lane & 2) == 0) {
+        a.maximum[r0] = maximum[0];
+        a.sum[r0]     = sum[0];
+        a.maximum[r1] = maximum[1];
+        a.sum[r1]     = sum[1];
+    }
+#pragma unroll
+    for (int b = 0; b < 8; ++b) {
+        const int d0 = c0 + (b ^ k_half) * 8;
+        const int d4 = d0 + 4;
+        common::store_vec(a.numerator + r0 * 256 + d0,
+                          make_float2(acc[b][0] * unscale, acc[b][1] * unscale));
+        common::store_vec(a.numerator + r0 * 256 + d4,
+                          make_float2(acc[b][4] * unscale, acc[b][5] * unscale));
+        common::store_vec(a.numerator + r1 * 256 + d0,
+                          make_float2(acc[b][2] * unscale, acc[b][3] * unscale));
+        common::store_vec(a.numerator + r1 * 256 + d4,
+                          make_float2(acc[b][6] * unscale, acc[b][7] * unscale));
+    }
+}
+
+// 4-query Quad HMMA kernel (4 warps = 128 threads, N = 16 keys, 26.5 KiB SMEM -> 3 CTAs/SM):
+// - Raw FP8 bufK + bufV (no VT transpose, no per-element dequant multiplies).
+// - Register-pipelined HBM prefetch overlapped with PV HMMA (2 barriers/tile).
+// - Per-warp skip when a query has 0 valid keys in the Gray-sorted 16-key tile.
+// - Per-warp rescale skip when softmax alpha == 1 and V-scale exponent stays within band.
+template <bool Dense, bool Vector, bool Ragged>
+__launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
+    const __grid_constant__ SparseGqaKernelArguments<GeometryQ16, Ragged> a, int queries,
+    int groups) {
+    constexpr int N     = VoltaQuadStorage::N;
+    constexpr int Warps = VoltaQuadStorage::Warps;
+    constexpr int KvLd  = VoltaQuadStorage::KvLd;
+    extern __shared__ __align__(16) unsigned char smem[];
+    auto& s = *reinterpret_cast<VoltaQuadStorage*>(smem);
+
+    const int sub_id = groups * 2 - 1 - int(blockIdx.x);
+    const int group  = sub_id >> 1;
+    const int half   = sub_id & 1;
+    const int head   = int(blockIdx.z);
+    const auto& tile = a.union_tiles[group];
+    const int count  = tile.sub_count[half];
     if (Dense ? count != UnionTile::dense : count < 0) return;
 
-    const int offset      = group * 8;
-    const auto first      = a.begin + offset;
-    const int packed      = min(8, queries - offset);
-    const auto last       = a.packet_end(first, packed);
-    const int lane        = threadIdx.x & 31;
-    const int warp        = threadIdx.x >> 5;
+    const int group_offset = a.union_start(group);
+    const int group_n =
+        min(UnionTile::queries,
+            a.union_rows() ? a.tokens - group_offset % a.tokens : queries - group_offset);
+    const int sub_offset = group_offset + half * 4;
+    const int sub_n      = max(0, min(4, group_n - half * 4));
+    if (sub_n == 0) return;
+
+    const auto first      = a.begin + sub_offset;
+    const auto last       = a.packet_end(first, sub_n);
+    const int tid         = int(threadIdx.x);
+    const int warp        = tid >> 5; // 0..3
+    const int lane        = tid & 31;
     const int qp          = (lane >> 2) & 3;
-    const int r           = (lane & 3) + ((lane & 16) ? 4 : 0);
-    const int m0          = ((lane & 16) ? 4 : 0) | (lane & 1);
+    const int key_half    = qp & 1;
+    const int k_half      = qp >> 1;
+    const int hi          = (lane >> 4) & 1;
+    const int pos         = (lane & 3) + 4 * hi;
+    const int m0          = (lane & 1) | (4 * hi);
     const int m1          = m0 | 2;
+    const int col_a       = lane & 2;
+    const int sm_row      = m0 | (2 * k_half);
+    const int sm_k0       = key_half * 8 + col_a;
+    const int sm_h2_0     = sm_k0 >> 1;
     const auto q          = first + warp;
-    const unsigned active = Dense ? ~0u : a.union_tiles[group].live;
-    const bool live       = (q < last) && ((active >> warp) & 1u);
-    const int position    = Dense && live ? a.positions[q] : -1;
-    const int end         = Dense ? (last > first ? a.positions[last - 1] + 1 : 0) : count * 4;
+    const unsigned active = tile.sub_live[half];
+    const bool live       = (q < last) && (((active >> warp) & 1u) != 0u);
     const int first_head  = head * 8;
 
+    if constexpr (Dense) {
+        if (lane == 0) s.pos[warp] = live ? a.positions[q] : -1;
+    }
+
+    // Load & Hadamard-rotate all 4 queries into s.q (already ends with __syncthreads()).
     sparse_gqa_prepare_query<kFp8Storage, Warps, Warps, 8, 8>(a, first, last, head, s.q, active);
 
-    constexpr float scale = common::kLog2E / 16;
-    float acc[8][8]{};
-    OnlineSoftmaxRow state[2];
+    const int end = Dense ? (max(max(s.pos[0], s.pos[1]), max(s.pos[2], s.pos[3])) + 1) : count * 4;
+    const int total_tiles = (end + N - 1) / N;
+    const int low_tile    = int(blockIdx.y) * total_tiles / a.splits;
+    const int high_tile   = (int(blockIdx.y) + 1) * total_tiles / a.splits;
+    const int num_tiles   = high_tile - low_tile;
 
-    const int tiles = (end + N - 1) / N;
-    const int low   = int(blockIdx.y) * tiles / a.splits * N;
-    const int high  = min(end, (int(blockIdx.y) + 1) * tiles / a.splits * N);
-    const int q_row = warp * 8 + r;
-    const auto present = [&](int row) {
-        return Dense || (((s.mask[row >> 2] >> ((row & 3) * 8)) & 0xffu) != 0u);
-    };
+    const auto table_base = std::int64_t(a.table_row(first)) * a.table_stride;
+    const auto* sub_blocks = tile.blocks + half * UnionTile::sub_capacity;
 
-    for (int k0 = low; k0 < high; k0 += N) {
-        if (threadIdx.x < N / 4) {
-            const int i = threadIdx.x;
-            if (k0 + 4 * i < end) {
-                const int ordinal = k0 / 4 + i;
+    // Warp 0 resolves the 4 blocks of tile `tile_idx` -> addr_*, valid_mask[0..3], row_present.
+    const auto resolve_tile = [&](int tile_idx) {
+        const int k0 = tile_idx * N;
+        if (lane < 4) {
+            if (k0 + 4 * lane < end) {
+                const int ordinal = tile_idx * 4 + lane;
                 int id            = ordinal;
                 if constexpr (!Dense) {
-                    const auto block = a.union_tiles[group].blocks[ordinal];
-                    id               = block.id;
-                    s.mask[i]        = block.membership;
+                    const auto blk  = sub_blocks[ordinal];
+                    id              = blk.id;
+                    s.tile_mask[lane] = blk.membership;
                 }
-                const auto page =
-                    a.tables[std::int64_t(a.table_row(first)) * a.table_stride + id / 16];
-                const int row = (id % 16) * 4;
-                s.addr_k[i]   = page + row * a.key.row + head * a.key.head;
-                s.addr_v[i]   = page + row * a.value.row + head * a.value.head;
-                s.addr_ks[i]  = page + row * a.key_scale.row + head * a.key_scale.head;
-                s.addr_vs[i]  = page + row * a.value_scale.row + head * a.value_scale.head;
+                const auto page = a.tables[table_base + id / 16];
+                const int row   = (id % 16) * 4;
+                s.addr_k[lane]  = page + row * a.key.row + head * a.key.head;
+                s.addr_v[lane]  = page + row * a.value.row + head * a.value.head;
+                s.addr_ks[lane] = page + row * a.key_scale.row + head * a.key_scale.head;
+                s.addr_vs[lane] = page + row * a.value_scale.row + head * a.value_scale.head;
             } else if constexpr (!Dense) {
-                s.mask[i] = 0u;
+                s.tile_mask[lane] = 0u;
             }
         }
-        __syncthreads();
-
-        load_k_fp8_direct<N, Warps, Vector>(a, s.addr_k, s.addr_ks, s.k, k0, end, present);
-        __syncthreads();
-
-        float score[8]{};
-        for (int d = 0; d < 256; d += 8) {
-            const uint4 qv = *reinterpret_cast<const uint4*>(
-                s.q + q_row * 256 + common::swizzle_xor_64(q_row, d));
-            const int kr   = qp * 8 + r;
-            const uint4 kv = *reinterpret_cast<const uint4*>(
-                s.k + kr * 256 + common::swizzle_xor_64(kr, d));
-            volta_qpn_mma(score, qv.x, qv.y, kv.x, kv.y);
-            volta_qpn_mma(score, qv.z, qv.w, kv.z, kv.w);
-        }
-
-        float maximum[2]{-CUDART_INF_F, -CUDART_INF_F};
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int local_k = qp * 8 + ((i & 1) | (lane & 2) | ((i >> 2) << 2));
+        __syncwarp();
+        unsigned m4 = 0u;
+        if (lane < N) {
             if constexpr (Dense) {
-                if (k0 + local_k > position) score[i] = -CUDART_INF_F;
+#pragma unroll
+                for (int w = 0; w < 4; ++w) {
+                    if (k0 + lane <= s.pos[w]) m4 |= (1u << w);
+                }
             } else {
-                if (k0 + local_k >= end ||
-                    !(s.mask[local_k >> 2] & (1u << (8 * (local_k & 3) + warp))))
-                    score[i] = -CUDART_INF_F;
+                if (k0 + lane < end) m4 = (s.tile_mask[lane >> 2] >> ((lane & 3) * 8)) & 0xfu;
             }
-            const int hi = (i >> 1) & 1;
-            maximum[hi]  = fmaxf(maximum[hi], score[i]);
         }
 #pragma unroll
-        for (int hi = 0; hi < 2; ++hi) {
-            maximum[hi] = fmaxf(maximum[hi], __shfl_xor_sync(0xffffffffu, maximum[hi], 2));
-            maximum[hi] = fmaxf(maximum[hi], __shfl_xor_sync(0xffffffffu, maximum[hi], 4));
-            maximum[hi] = fmaxf(maximum[hi], __shfl_xor_sync(0xffffffffu, maximum[hi], 8));
+        for (int w = 0; w < 4; ++w) {
+            const unsigned vm = __ballot_sync(0xffffffffu, lane < N && ((m4 >> w) & 1u));
+            if (lane == 0) s.valid_mask[w] = vm;
         }
-        const float alpha[2]{state[0].update(maximum[0], scale),
-                             state[1].update(maximum[1], scale)};
+        const unsigned rp = __ballot_sync(0xffffffffu, lane < N && m4 != 0u);
+        if (lane == 0) s.row_present = rp;
+    };
 
-        float tile_sum[2]{};
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const int hi      = (i >> 1) & 1;
-            const int local_k = qp * 8 + ((i & 1) | (lane & 2) | ((i >> 2) << 2));
-            const float p     = state[hi].probability(score[i], scale);
-            tile_sum[hi] += p;
-            s.p[warp][hi ? m1 : m0][local_k] = __float2half_rn(p);
+    const int r0 = tid >> 4; // 0..7
+    const int r1 = r0 + 8;   // 8..15
+    const int ch = tid & 15; // 0..15 (16B chunks -> 256B/row)
+
+    auto fetch_tile = [&](uint4& k0_out, uint4& k1_out, uint4& v0_out, uint4& v1_out,
+                          std::uint8_t& ks0, std::uint8_t& ks1, std::uint8_t& vs0,
+                          std::uint8_t& vs1, unsigned& vmask_out) {
+        const unsigned rp = s.row_present;
+        vmask_out         = s.valid_mask[warp];
+        if ((rp >> r0) & 1u) {
+            const int b0 = r0 >> 2, o0 = r0 & 3;
+            k0_out = load_u16_bytes<Vector>(a.key.data + s.addr_k[b0] + o0 * a.key.row + ch * 16);
+            v0_out =
+                load_u16_bytes<Vector>(a.value.data + s.addr_v[b0] + o0 * a.value.row + ch * 16);
+        } else {
+            k0_out = make_uint4(0u, 0u, 0u, 0u);
+            v0_out = make_uint4(0u, 0u, 0u, 0u);
         }
-        state[0].accumulate(alpha[0], tile_sum[0]);
-        state[1].accumulate(alpha[1], tile_sum[1]);
+        if ((rp >> r1) & 1u) {
+            const int b1 = r1 >> 2, o1 = r1 & 3;
+            k1_out = load_u16_bytes<Vector>(a.key.data + s.addr_k[b1] + o1 * a.key.row + ch * 16);
+            v1_out =
+                load_u16_bytes<Vector>(a.value.data + s.addr_v[b1] + o1 * a.value.row + ch * 16);
+        } else {
+            k1_out = make_uint4(0u, 0u, 0u, 0u);
+            v1_out = make_uint4(0u, 0u, 0u, 0u);
+        }
+        if (warp == 0) {
+            const int sr = lane & 15;
+            const bool ok = ((rp >> sr) & 1u) != 0u;
+            if (lane < 16) {
+                if (ok) {
+                    const auto base = s.addr_ks[sr >> 2] + (sr & 3) * a.key_scale.row;
+                    ks0             = a.key_scale.data[base];
+                    ks1             = a.key_scale.data[base + 1];
+                } else {
+                    ks0 = 0u;
+                    ks1 = 0u;
+                }
+            } else {
+                if (ok) {
+                    const auto base = s.addr_vs[sr >> 2] + (sr & 3) * a.value_scale.row;
+                    vs0             = a.value_scale.data[base];
+                    vs1             = a.value_scale.data[base + 1];
+                } else {
+                    vs0 = 0u;
+                    vs1 = 0u;
+                }
+            }
+        }
+    };
+
+    constexpr float scale = common::kLog2E / 16;
+    float o[8][8]{};
+    OnlineSoftmaxRow state_my;
+    int u_cur         = 0;
+    bool first_active = true;
+
+    const int q_row     = warp * 8 + pos;
+    const int key_b     = key_half * 8 + pos;
+    const int vflip     = 8 * k_half;
+    const auto* vbase   = s.bufV + (lane & 3) * KvLd + qp * 64 + 4 * hi;
+    auto* kst0          = reinterpret_cast<uint4*>(s.bufK + r0 * KvLd) + ch;
+    auto* kst1          = reinterpret_cast<uint4*>(s.bufK + r1 * KvLd) + ch;
+    auto* vst0          = reinterpret_cast<uint4*>(s.bufV + r0 * KvLd) + ch;
+    auto* vst1          = reinterpret_cast<uint4*>(s.bufV + r1 * KvLd) + ch;
+
+    if (num_tiles > 0) {
+        if (warp == 0) resolve_tile(low_tile);
         __syncthreads();
 
-        load_vt_fp8_direct<N, Warps, Vector>(a, s.addr_v, s.addr_vs, s.vt, k0, end, present);
+        uint4 nk0, nk1, pv0, pv1;
+        std::uint8_t nks0 = 0u, nks1 = 0u, nvs0 = 0u, nvs1 = 0u;
+        unsigned cur_valid = 0u;
+        fetch_tile(nk0, nk1, pv0, pv1, nks0, nks1, nvs0, nvs1, cur_valid);
+        *kst0 = nk0;
+        *kst1 = nk1;
+        if (warp == 0) {
+            const int sr = lane & 15;
+            if (lane < 16) {
+                s.ks[sr][0] = ue8m0_k_scale_256(nks0);
+                s.ks[sr][1] = ue8m0_k_scale_256(nks1);
+            } else {
+                s.vs_raw[0][0][sr] = nvs0;
+                s.vs_raw[0][1][sr] = nvs1;
+            }
+        }
+        __syncthreads();
+        if (num_tiles > 1 && warp == 0) resolve_tile(low_tile + 1);
         __syncthreads();
 
+        for (int t = 0; t < num_tiles; ++t) {
+            // Deposit current tile's V (prefetched during previous tile's PV).
+            *vst0 = pv0;
+            *vst1 = pv1;
+
+            const bool active_tile = live && (cur_valid != 0u);
+            float al_a = 1.0f, al_b = 1.0f;
+
+            if (active_tile) {
+                // QK: k_half = 0 computes dims 0..127 (group 0), k_half = 1 computes 128..255 (group 1).
+                float score[8]{};
+                const auto* k_row_ptr = s.bufK + key_b * KvLd + k_half * 128;
 #pragma unroll
-        for (int dt = 0; dt < 8; ++dt) {
+                for (int d_blk = 0; d_blk < 8; ++d_blk) {
+                    const int d    = k_half * 128 + d_blk * 16;
+                    const uint4 kw = *reinterpret_cast<const uint4*>(k_row_ptr + d_blk * 16);
+                    const uint4 q0 = *reinterpret_cast<const uint4*>(
+                        s.q + q_row * 256 + common::swizzle_xor_64(q_row, d));
+                    const uint4 q1 = *reinterpret_cast<const uint4*>(
+                        s.q + q_row * 256 + common::swizzle_xor_64(q_row, d + 8));
+                    unsigned h0, h1;
+                    fp8_u32_to_half2_u32(kw.x, h0, h1);
+                    volta_qpn_mma(score, q0.x, q0.y, h0, h1);
+                    fp8_u32_to_half2_u32(kw.y, h0, h1);
+                    volta_qpn_mma(score, q0.z, q0.w, h0, h1);
+                    fp8_u32_to_half2_u32(kw.z, h0, h1);
+                    volta_qpn_mma(score, q1.x, q1.y, h0, h1);
+                    fp8_u32_to_half2_u32(kw.w, h0, h1);
+                    volta_qpn_mma(score, q1.z, q1.w, h0, h1);
+                }
+
+                // Apply UE8M0 group scale once per key.
 #pragma unroll
-            for (int i = 0; i < 8; ++i) acc[dt][i] *= alpha[(i >> 1) & 1];
-        }
-        for (int k8 = 0; k8 < N; k8 += 8) {
-            const uint4 pv    = *reinterpret_cast<const uint4*>(&s.p[warp][r][k8]);
-            const int k_chunk = k8 >> 3;
+                for (int kq = 0; kq < 4; ++kq) {
+                    const int key  = key_half * 8 + col_a + (kq & 1) + 4 * (kq >> 1);
+                    const float sc = s.ks[key][k_half];
+                    const int e0   = (kq & 1) + 4 * (kq >> 1);
+                    score[e0] *= sc;
+                    score[e0 + 2] *= sc;
+                }
+
+                // Combine k_half=0 and k_half=1 across lane ^ 8: every lane owns 4 keys of head sm_row.
+                float kept[4];
 #pragma unroll
-            for (int dt = 0; dt < 8; ++dt) {
-                const int col_d = dt * 32 + qp * 8 + r;
-                const int pk    = ((k_chunk ^ ((col_d >> 4) & ChunkMask)) << 3);
-                const uint4 vv  = *reinterpret_cast<const uint4*>(&s.vt[col_d * VTStride + pk]);
-                volta_qpn_mma(acc[dt], pv.x, pv.y, vv.x, vv.y);
-                volta_qpn_mma(acc[dt], pv.z, pv.w, vv.z, vv.w);
+                for (int j = 0; j < 4; ++j) {
+                    const int e      = (j & 1) + 4 * (j >> 1);
+                    const float mine = k_half ? score[e + 2] : score[e];
+                    const float send = k_half ? score[e] : score[e + 2];
+                    kept[j]          = mine + __shfl_xor_sync(0xffffffffu, send, 8);
+                }
+
+                // All-32-lane register-only online softmax.
+                const unsigned mv = cur_valid >> sm_k0;
+                const float s0    = (mv & 1u) ? kept[0] : -CUDART_INF_F;
+                const float s1    = (mv & 2u) ? kept[1] : -CUDART_INF_F;
+                const float s2    = (mv & 16u) ? kept[2] : -CUDART_INF_F;
+                const float s3    = (mv & 32u) ? kept[3] : -CUDART_INF_F;
+                float bm          = fmaxf(fmaxf(s0, s1), fmaxf(s2, s3));
+                bm                = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 2));
+                bm                = fmaxf(bm, __shfl_xor_sync(0xffffffffu, bm, 4));
+                const float my_al = state_my.update<false>(bm, scale);
+                const float p0    = state_my.probability(s0, scale);
+                const float p1    = state_my.probability(s1, scale);
+                const float p2    = state_my.probability(s2, scale);
+                const float p3    = state_my.probability(s3, scale);
+                float bl          = (p0 + p1) + (p2 + p3);
+                bl += __shfl_xor_sync(0xffffffffu, bl, 2);
+                bl += __shfl_xor_sync(0xffffffffu, bl, 4);
+                state_my.accumulate(my_al, bl);
+
+                const float other_al = __shfl_xor_sync(0xffffffffu, my_al, 8);
+                al_a                 = k_half ? other_al : my_al;
+                al_b                 = k_half ? my_al : other_al;
+
+                unsigned* sp_warp             = s.sp16 + warp * 64;
+                sp_warp[sm_row * 8 + sm_h2_0] = common::pack_f16x2(p0, p1);
+                sp_warp[sm_row * 8 + sm_h2_0 + 2] = common::pack_f16x2(p2, p3);
+            }
+
+            // Issue next tile's HBM prefetch so it overlaps with PV HMMA below.
+            uint4 nv0{}, nv1{};
+            unsigned next_valid = 0u;
+            const bool more     = (t + 1) < num_tiles;
+            if (more) {
+                fetch_tile(nk0, nk1, nv0, nv1, nks0, nks1, nvs0, nvs1, next_valid);
+            }
+            __syncthreads(); // #1: bufV ready for PV; bufK/ks/addr_* done for QK & prefetch.
+
+            if (active_tile) {
+                const uint4 vs_u4 =
+                    *reinterpret_cast<const uint4*>(s.vs_raw[t & 1][k_half]);
+                const unsigned vs_w[4]{vs_u4.x, vs_u4.y, vs_u4.z, vs_u4.w};
+                int max_vs = 0;
+#pragma unroll
+                for (int k = 0; k < 16; ++k) {
+                    if ((cur_valid >> k) & 1u) {
+                        const int vcode = int((vs_w[k >> 2] >> ((k & 3) * 8)) & 0xffu);
+                        if (vcode != 255) max_vs = max(max_vs, vcode);
+                    }
+                }
+                const int u_ideal = 129 - max_vs;
+                const int cur_top = max_vs - 119 + u_cur;
+                const int u_next  = (first_active || cur_top > 14 || cur_top < 2) ? u_ideal : u_cur;
+
+                if (!first_active) {
+                    const float du_s  = (u_next == u_cur) ? 1.0f : ldexpf(1.0f, u_next - u_cur);
+                    const float eff_a = al_a * du_s;
+                    const float eff_b = al_b * du_s;
+                    if (__any_sync(0xffffffffu, eff_a != 1.0f || eff_b != 1.0f)) {
+#pragma unroll
+                        for (int b = 0; b < 8; ++b) {
+#pragma unroll
+                            for (int e = 0; e < 8; ++e) o[b][e] *= (e & 2) ? eff_b : eff_a;
+                        }
+                    }
+                }
+                u_cur        = u_next;
+                first_active = false;
+
+                const unsigned* sp_warp = s.sp16 + warp * 64;
+                const uint4 pa0         = *reinterpret_cast<const uint4*>(sp_warp + pos * 8);
+                const uint4 pa1         = *reinterpret_cast<const uint4*>(sp_warp + pos * 8 + 4);
+                const unsigned pa[8]{pa0.x, pa0.y, pa0.z, pa0.w, pa1.x, pa1.y, pa1.z, pa1.w};
+
+                const auto scale_p_pair = [&](unsigned p_h2, unsigned vs_pair) -> unsigned {
+                    const float2 pf = __half22float2(*reinterpret_cast<const half2*>(&p_h2));
+                    const int c0    = int(vs_pair & 0xffu);
+                    const int c1    = int((vs_pair >> 8) & 0xffu);
+                    const int e0    = c0 - 119 + u_cur;
+                    const int e1    = c1 - 119 + u_cur;
+                    const float s0  = (c0 == 255)   ? CUDART_NAN_F
+                                      : (e0 < -126) ? 0.0f
+                                                    : __uint_as_float(unsigned(min(e0, 127) + 127) << 23);
+                    const float s1  = (c1 == 255)   ? CUDART_NAN_F
+                                      : (e1 < -126) ? 0.0f
+                                                    : __uint_as_float(unsigned(min(e1, 127) + 127) << 23);
+                    const half2 h   = __floats2half2_rn(pf.x * s0, pf.y * s1);
+                    return *reinterpret_cast<const unsigned*>(&h);
+                };
+
+                unsigned a_frag[4][2];
+#pragma unroll
+                for (int st = 0; st < 4; ++st) {
+                    const unsigned vw = vs_w[st];
+                    a_frag[st][0]     = scale_p_pair(pa[2 * st], vw);
+                    a_frag[st][1]     = scale_p_pair(pa[2 * st + 1], vw >> 16);
+                }
+
+                // PV: 8 dim blocks x 4 key steps = 32 row.row HMMA (0-way bank conflict via vflip).
+#pragma unroll
+                for (int bh = 0; bh < 4; ++bh) {
+                    unsigned vcode[8];
+#pragma unroll
+                    for (int bi = 0; bi < 2; ++bi) {
+                        const auto* vb = vbase + (((2 * bh + bi) * 8) ^ vflip);
+#pragma unroll
+                        for (int st = 0; st < 4; ++st) {
+                            vcode[4 * bi + st] =
+                                *reinterpret_cast<const unsigned*>(vb + st * (4 * KvLd));
+                        }
+                    }
+                    unsigned vlo[8], vhi[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) fp8_u32_to_half2_u32(vcode[j], vlo[j], vhi[j]);
+#pragma unroll
+                    for (int bi = 0; bi < 2; ++bi) {
+#pragma unroll
+                        for (int st = 0; st < 4; ++st) {
+                            volta_qpn_mma_rr(o[2 * bh + bi], a_frag[st][0], a_frag[st][1],
+                                             vlo[4 * bi + st], vhi[4 * bi + st]);
+                        }
+                    }
+                }
+            }
+
+            if (more) {
+                *kst0 = nk0;
+                *kst1 = nk1;
+                pv0   = nv0;
+                pv1   = nv1;
+                if (warp == 0) {
+                    const int sr = lane & 15;
+                    if (lane < 16) {
+                        s.ks[sr][0] = ue8m0_k_scale_256(nks0);
+                        s.ks[sr][1] = ue8m0_k_scale_256(nks1);
+                    } else {
+                        const int ns       = (t + 1) & 1;
+                        s.vs_raw[ns][0][sr] = nvs0;
+                        s.vs_raw[ns][1][sr] = nvs1;
+                    }
+                }
+                if (warp == 0 && (t + 2) < num_tiles) resolve_tile(low_tile + t + 2);
+                cur_valid = next_valid;
+                __syncthreads(); // #2: next K/ks/vs/addr ready & all warps done with bufV.
             }
         }
     }
 
-    float maximum[2]{state[0].maximum * scale, state[1].maximum * scale};
-    float sum[2]{state[0].sum, state[1].sum};
-#pragma unroll
-    for (int hi = 0; hi < 2; ++hi) {
-        sum[hi] += __shfl_xor_sync(0xffffffffu, sum[hi], 2);
-        sum[hi] += __shfl_xor_sync(0xffffffffu, sum[hi], 4);
-        sum[hi] += __shfl_xor_sync(0xffffffffu, sum[hi], 8);
-    }
+    const float my_max    = state_my.maximum * scale;
+    const float other_max = __shfl_xor_sync(0xffffffffu, my_max, 8);
+    const float my_sum    = state_my.sum;
+    const float other_sum = __shfl_xor_sync(0xffffffffu, my_sum, 8);
+    const float maximum[2]{k_half ? other_max : my_max, k_half ? my_max : other_max};
+    const float sum[2]{k_half ? other_sum : my_sum, k_half ? my_sum : other_sum};
+    const float unscale = first_active ? 0.0f : ldexpf(1.0f, -u_cur);
 
     if (a.numerator) {
         if (!live) return;
-        store_hmma_partial(a, q, int(blockIdx.y), first_head, acc, maximum, sum, m0, m1, qp, lane);
+        store_quad_partial(a, q, int(blockIdx.y), first_head, o, unscale, maximum, sum, m0, m1, qp,
+                           k_half, lane);
         return;
     }
-    if (warp >= packed) return;
+    if (warp >= sub_n) return;
     if (!live) {
         for (int i = lane; i < 8 * 128; i += 32) {
             *reinterpret_cast<unsigned*>(a.out + (q * a.query_heads + first_head + i / 128) * 256 +
-                                         (i % 128) * 2) = 0;
+                                         (i % 128) * 2) = 0u;
         }
         return;
     }
-    const float inv[2]{__frcp_rn(sum[0]), __frcp_rn(sum[1])};
-    store_hmma_direct(a, q, first_head, acc, inv, m0, m1, qp, lane);
+    const float inv[2]{sum[0] > 0.0f ? unscale * __frcp_rn(sum[0]) : 0.0f,
+                       sum[1] > 0.0f ? unscale * __frcp_rn(sum[1]) : 0.0f};
+    store_quad_direct(a, q, first_head, o, inv, m0, m1, qp, k_half, lane);
 }
 
 template <bool Vector, bool Ragged>
 __launch_bounds__(64, 1) __global__ void qsa_volta_hmma_fallback_kernel(
     const __grid_constant__ SparseGqaKernelArguments<GeometryQ16, Ragged> a) {
     const int q_local = a.group_query(blockIdx.x);
-    if (a.union_tiles[q_local / UnionTile::queries].count != UnionTile::fallback) return;
+    if (!a.union_is_fallback(q_local)) return;
     extern __shared__ __align__(16) unsigned char smem[];
     auto& s = *reinterpret_cast<VoltaGqaStorage<64, 2, 1, 32>*>(smem);
     sparse_gqa_volta_hmma_body<64, 2, Vector, false>(a, s, a.begin + q_local,
@@ -781,16 +1174,29 @@ __launch_bounds__(64, 1) __global__ void qsa_volta_hmma_fallback_kernel(
 template <bool Vector, bool Ragged>
 void launch_block_union_volta(SparseGqaKernelArguments<GeometryQ16, Ragged> a, int queries,
                               cudaStream_t stream) {
-    const int groups = (queries + 7) / 8;
-    classify_tiles_volta<Ragged><<<groups, 256, 0, stream>>>(a, queries, UnionTile::capacity);
-    const auto submit_union = [&]<bool Dense>() {
-        constexpr auto kernel = qsa_volta_hmma_union_kernel<Dense, Vector, Ragged>;
-        constexpr int bytes   = int(sizeof(VoltaUnionStorage));
+    const int groups = a.union_rows() ? a.batch * sparse_gqa_union_groups(a.tokens)
+                                      : sparse_gqa_union_groups(queries);
+    {
+        static const bool classify_smem_configured = []() {
+            (void)cudaFuncSetAttribute(classify_tiles_quad_volta<true>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+            (void)cudaFuncSetAttribute(classify_tiles_quad_volta<false>,
+                                       cudaFuncAttributePreferredSharedMemoryCarveout,
+                                       cudaSharedmemCarveoutMaxShared);
+            return true;
+        }();
+        (void)classify_smem_configured;
+        classify_tiles_quad_volta<Ragged><<<groups * 2, 128, 0, stream>>>(a, queries);
+    }
+    const auto submit_quad = [&]<bool Dense>() {
+        constexpr auto kernel = qsa_volta_hmma_quad_kernel<Dense, Vector, Ragged>;
+        constexpr int bytes   = int(sizeof(VoltaQuadStorage));
         const int shared      = common::prepare_shared<bytes, kernel, true>();
-        kernel<<<dim3(groups, a.splits, 2), 256, shared, stream>>>(a, queries);
+        kernel<<<dim3(groups * 2, a.splits, 2), 128, shared, stream>>>(a, queries, groups);
     };
-    submit_union.template operator()<true>();
-    submit_union.template operator()<false>();
+    submit_quad.template operator()<true>();
+    submit_quad.template operator()<false>();
     {
         constexpr auto kernel = qsa_volta_hmma_fallback_kernel<Vector, Ragged>;
         constexpr int bytes   = int(sizeof(VoltaGqaStorage<64, 2, 1, 32>));

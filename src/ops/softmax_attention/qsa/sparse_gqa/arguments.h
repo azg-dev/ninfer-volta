@@ -29,10 +29,16 @@ struct SparseGqaWork {
 struct SparseGqaUnionTile {
     static constexpr int queries = 8, capacity = 1280;
     static constexpr int dense = -2, fallback = -1, sub4 = -3;
+#if NINFER_TARGET_V100
+    static constexpr int sub_capacity = 2052;
+#endif
     int count;
     unsigned live;
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_V100
     int sub_count[2];
+#endif
+#if NINFER_TARGET_V100
+    unsigned sub_live[2];
 #endif
 
     struct Block {
@@ -40,7 +46,9 @@ struct SparseGqaUnionTile {
         unsigned membership;
     };
 
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_V100
+    Block blocks[2 * sub_capacity];
+#elif NINFER_TARGET_SPARK
     Block blocks[2 * capacity];
 #else
     Block blocks[capacity];
@@ -154,7 +162,7 @@ struct SparseGqaKernelArguments : SparseGqaInput<Ragged> {
         const int group  = union_group(offset);
         const auto& tile = this->union_tiles[group];
         if (tile.count == SparseGqaUnionTile::fallback) return true;
-#if NINFER_TARGET_SPARK
+#if NINFER_TARGET_SPARK || NINFER_TARGET_V100
         if (tile.count == SparseGqaUnionTile::sub4) {
             const int local = offset - union_start(group);
             return tile.sub_count[local >> 2] == SparseGqaUnionTile::fallback;
