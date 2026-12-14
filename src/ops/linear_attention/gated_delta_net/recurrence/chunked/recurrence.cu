@@ -839,12 +839,12 @@ __global__ __launch_bounds__(128, 3) void volta_chunk_recurrence_kernel(
                         c_col;
                     common::store_vec(
                         args.out + off0 + 0,
-                        __floats2bfloat162_rn((p0 * acc_qh[0] + o_acc[0]) * args.scale,
-                                              (p0 * acc_qh[1] + o_acc[1]) * args.scale));
+                        common::bf16x2_rn((p0 * acc_qh[0] + o_acc[0]) * args.scale,
+                                          (p0 * acc_qh[1] + o_acc[1]) * args.scale));
                     common::store_vec(
                         args.out + off0 + 4,
-                        __floats2bfloat162_rn((p0 * acc_qh[4] + o_acc[4]) * args.scale,
-                                              (p0 * acc_qh[5] + o_acc[5]) * args.scale));
+                        common::bf16x2_rn((p0 * acc_qh[4] + o_acc[4]) * args.scale,
+                                          (p0 * acc_qh[5] + o_acc[5]) * args.scale));
                 }
                 if (t1 < args.tokens) {
                     const auto off1 =
@@ -852,12 +852,12 @@ __global__ __launch_bounds__(128, 3) void volta_chunk_recurrence_kernel(
                         c_col;
                     common::store_vec(
                         args.out + off1 + 0,
-                        __floats2bfloat162_rn((p1 * acc_qh[2] + o_acc[2]) * args.scale,
-                                              (p1 * acc_qh[3] + o_acc[3]) * args.scale));
+                        common::bf16x2_rn((p1 * acc_qh[2] + o_acc[2]) * args.scale,
+                                          (p1 * acc_qh[3] + o_acc[3]) * args.scale));
                     common::store_vec(
                         args.out + off1 + 4,
-                        __floats2bfloat162_rn((p1 * acc_qh[6] + o_acc[6]) * args.scale,
-                                              (p1 * acc_qh[7] + o_acc[7]) * args.scale));
+                        common::bf16x2_rn((p1 * acc_qh[6] + o_acc[6]) * args.scale,
+                                          (p1 * acc_qh[7] + o_acc[7]) * args.scale));
                 }
             }
             {

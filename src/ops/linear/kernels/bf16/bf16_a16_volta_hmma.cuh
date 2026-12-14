@@ -310,7 +310,7 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
         return __ldg(reinterpret_cast<const uint4*>(base + k_off));
     };
 
-    const auto conv_store = [&](half* dst, uint4 raw, unsigned& max_u) {
+    const auto conv_store_w = [&](half* dst, uint4 raw, unsigned& max_u) {
         const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
         __align__(16) half2 h[4];
 #pragma unroll
@@ -318,8 +318,23 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
             const unsigned lo = words[j] & 0x7fffu, hi = (words[j] >> 16) & 0x7fffu;
             const unsigned mx = max(lo, hi);
             max_u             = max(max_u, mx);
-            if (mx >= 0x4780u) bad_flag = 1u;
-            h[j] = bf16x2_to_half2(words[j]);
+            if (mx >= 0x4480u) bad_flag = 1u;
+            const float2 f = common::bf16x2_bits_to_float2(words[j]);
+            h[j]           = __floats2half2_rn(f.x * 64.0f, f.y * 64.0f);
+        }
+        *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(h);
+    };
+    const auto conv_store_x = [&](half* dst, uint4 raw, unsigned& max_u) {
+        const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
+        __align__(16) half2 h[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned lo = words[j] & 0x7fffu, hi = (words[j] >> 16) & 0x7fffu;
+            const unsigned mx = max(lo, hi);
+            max_u             = max(max_u, mx);
+            if (mx >= 0x4580u) bad_flag = 1u;
+            const float2 f = common::bf16x2_bits_to_float2(words[j]);
+            h[j]           = __floats2half2_rn(f.x * 16.0f, f.y * 16.0f);
         }
         *reinterpret_cast<uint4*>(dst) = *reinterpret_cast<const uint4*>(h);
     };
@@ -332,9 +347,9 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
     float c[kWarpTilesM][kWarpTilesN][8]{};
 
     for (int kt = 0; kt < k_tiles; ++kt) {
-        conv_store(w_s + w_row0 * kStride + w_k0, rw0, max_w_u);
-        conv_store(w_s + w_row1 * kStride + w_k1, rw1, max_w_u);
-        conv_store(x_s + x_tok * kStride + x_k, rx0, max_x_u);
+        conv_store_w(w_s + w_row0 * kStride + w_k0, rw0, max_w_u);
+        conv_store_w(w_s + w_row1 * kStride + w_k1, rw1, max_w_u);
+        conv_store_x(x_s + x_tok * kStride + x_k, rx0, max_x_u);
         __syncthreads();
 
         // Prefetch next K-tile while Tensor Cores execute on SMEM.
@@ -373,9 +388,9 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
 
     // Check if the entire tile's weights or activations are tiny (underflow risk) or overflowed.
     const bool any_overflow = __syncthreads_or(bad_flag != 0u) != 0;
-    const bool w_has_normal = __syncthreads_or(max_w_u >= 0x3a80u) != 0;
+    const bool w_has_normal = __syncthreads_or(max_w_u >= 0x3780u) != 0;
     const bool w_has_nz     = __syncthreads_or(max_w_u != 0u) != 0;
-    const bool x_has_normal = __syncthreads_or(max_x_u >= 0x3a80u) != 0;
+    const bool x_has_normal = __syncthreads_or(max_x_u >= 0x3880u) != 0;
     const bool x_has_nz     = __syncthreads_or(max_x_u != 0u) != 0;
     const bool use_fp32     = any_overflow || (w_has_nz && !w_has_normal) || (x_has_nz && !x_has_normal);
 
@@ -420,7 +435,7 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
                     const int col_idx = (i & 1) | (lane & 2) | ((i >> 2) << 2);
                     const int local_t = warp_n * 16 + ni * 8 + tok_idx;
                     const int local_r = warp_m * (kWarpTilesM * 32) + mi * 32 + qp * 8 + col_idx;
-                    out_s[local_t * BM + local_r] = c[mi][ni][i];
+                    out_s[local_t * BM + local_r] = c[mi][ni][i] * (1.0f / 1024.0f);
                 }
             }
         }
@@ -449,7 +464,7 @@ void bf16_volta_gemm_kernel(Bf16A16Operands p, Output output, Epilogue epilogue)
                     const int row     = m0 + local_r;
                     if (local_t < tokens && row < p.rows) {
                         const int tok = token0 + local_t;
-                        output.store(row, tok, epilogue.apply(row, tok, c[mi][ni][i]));
+                        output.store(row, tok, epilogue.apply(row, tok, c[mi][ni][i] * (1.0f / 1024.0f)));
                     }
                 }
             }

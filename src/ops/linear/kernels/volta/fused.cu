@@ -33,27 +33,27 @@ struct GmSegmentedOutput {
 
     __device__ __forceinline__ void store(int row, int token, float value) const {
         if (row < r0) {
-            d0[std::int64_t(token) * r0 + row] = __float2bfloat16_rn(value);
+            d0[std::int64_t(token) * r0 + row] = common::bf16_rn(value);
             return;
         }
         row -= r0;
         if constexpr (Count >= 2) {
             if (row < r1) {
-                d1[std::int64_t(token) * r1 + row] = __float2bfloat16_rn(value);
+                d1[std::int64_t(token) * r1 + row] = common::bf16_rn(value);
                 return;
             }
             row -= r1;
         }
         if constexpr (Count >= 3) {
             if (row < r2) {
-                d2[std::int64_t(token) * r2 + row] = __float2bfloat16_rn(value);
+                d2[std::int64_t(token) * r2 + row] = common::bf16_rn(value);
                 return;
             }
             row -= r2;
         }
         if constexpr (Count >= 4) {
             if (row < r3) {
-                d3[std::int64_t(token) * r3 + row] = __float2bfloat16_rn(value);
+                d3[std::int64_t(token) * r3 + row] = common::bf16_rn(value);
             }
         }
     }
@@ -71,7 +71,7 @@ struct GmHalfOutput {
         const int r            = token & 7;
         const std::int64_t idx = (((std::int64_t(group) * Tiles + tile) * 2 + khalf) * 8 + r) * 8 +
                                  sub;
-        gm[idx] = __float2half_rn(__bfloat162float(__float2bfloat16_rn(value)));
+        gm[idx] = __float2half_rn(__bfloat162float(common::bf16_rn(value)));
     }
 
     __device__ __forceinline__ void store_zero(int row, int token) const {
@@ -147,7 +147,7 @@ __launch_bounds__(640, 2) __global__
     for (int j = 0; j < 4; ++j) {
         const float2 xf         = __bfloat1622float2(xp[j]);
         const float2 wf         = __bfloat1622float2(wp[j]);
-        const __nv_bfloat162 bf = __floats2bfloat162_rn(xf.x * inv * (wf.x + 1.0f),
+        const __nv_bfloat162 bf = common::bf16x2_rn(xf.x * inv * (wf.x + 1.0f),
                                                         xf.y * inv * (wf.y + 1.0f));
         dst[j]                  = __float22half2_rn(__bfloat1622float2(bf));
     }
@@ -183,7 +183,7 @@ __launch_bounds__(256) __global__
         for (int j = 0; j < 4; ++j) {
             const float2 xf         = __bfloat1622float2(xp[j]);
             const float2 gf         = __bfloat1622float2(gp[j]);
-            const __nv_bfloat162 bf = __floats2bfloat162_rn(xf.x * common::sigmoid(gf.x),
+            const __nv_bfloat162 bf = common::bf16x2_rn(xf.x * common::sigmoid(gf.x),
                                                             xf.y * common::sigmoid(gf.y));
             dst[j]                  = __float22half2_rn(__bfloat1622float2(bf));
         }
@@ -243,9 +243,9 @@ __launch_bounds__(128) __global__
     const float2 z0 = __bfloat1622float2(z[row_base + lane]);
     const float2 z1 = __bfloat1622float2(z[row_base + lane + 32]);
 
-    const __nv_bfloat162 b0 = __floats2bfloat162_rn(x0.x * inv * w0.x * common::silu(z0.x),
+    const __nv_bfloat162 b0 = common::bf16x2_rn(x0.x * inv * w0.x * common::silu(z0.x),
                                                     x0.y * inv * w0.y * common::silu(z0.y));
-    const __nv_bfloat162 b1 = __floats2bfloat162_rn(x1.x * inv * w1.x * common::silu(z1.x),
+    const __nv_bfloat162 b1 = common::bf16x2_rn(x1.x * inv * w1.x * common::silu(z1.x),
                                                     x1.y * inv * w1.y * common::silu(z1.y));
     write_pair(lane * 2, __float22half2_rn(__bfloat1622float2(b0)));
     write_pair(lane * 2 + 64, __float22half2_rn(__bfloat1622float2(b1)));
@@ -359,7 +359,7 @@ __global__ __launch_bounds__(Threads) void gdn_norm_control_to_gm_kernel(
                 for (int j = 0; j < 4; ++j) {
                     const float2 n          = __bfloat1622float2(np[j]);
                     const float2 xf         = __bfloat1622float2(xp[j]);
-                    const __nv_bfloat162 bf = __floats2bfloat162_rn(xf.x * inv * (1.0f + n.x),
+                    const __nv_bfloat162 bf = common::bf16x2_rn(xf.x * inv * (1.0f + n.x),
                                                                     xf.y * inv * (1.0f + n.y));
                     hdst[j]                 = __float22half2_rn(__bfloat1622float2(bf));
                 }

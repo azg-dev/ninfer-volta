@@ -1,7 +1,7 @@
 #include "ops/softmax_attention/qsa/indexer/plan.h"
 #include "ops/common/host/launch.h"
 #include "ops/common/host/operands.h"
-#include "ops/softmax_attention/qsa/indexer/score.cuh"
+#include "ops/softmax_attention/qsa/indexer/v100/score_hmma.cuh"
 #include "ops/softmax_attention/qsa/indexer/score_simt.cuh"
 #include "ops/softmax_attention/qsa/indexer/finish.cuh"
 
@@ -14,20 +14,21 @@ template <bool Vector, class Arguments>
 __global__ __launch_bounds__(256) void indexer_mma_partition_v100(const __grid_constant__ Arguments a,
                                                                   int first_part) {
     constexpr int Tile = 4;
-    extern __shared__ __align__(16) __nv_bfloat16 pipe[];
-    auto* scores =
-        reinterpret_cast<float*>(pipe + 2 * kIndexerStageKeys<kIndexHeadDim> * kIndexHeadDim);
+    extern __shared__ __align__(16) half pipe[];
+    constexpr std::size_t kPipeElems = kIndexerV100HmmaSmemBytes<Tile> / sizeof(half);
+    auto* scores                     = reinterpret_cast<float*>(pipe + kPipeElems);
     const int task    = blockIdx.x;
     const int per_row = (a.width + Tile - 1) / Tile;
     const int groups = per_row * a.batch, group = task % groups;
     const int start = group % per_row * Tile, b = group / per_row;
     const int part = first_part + task / groups, first = part * kIndexerPartition;
-    indexer_score_tile<Tile, Vector, 256>(
+    indexer_score_tile_v100_hmma<Tile, Vector, 256>(
         a, b, start, first, first + kIndexerPartition, kIndexerStageKeys<kIndexHeadDim>, pipe,
         [&](int slot, int g, float value) {
             scores[(slot - (b * a.width + start)) * kIndexerPartition + g - first] = value;
         });
     __syncthreads();
+    static_assert(sizeof(Top512Storage<8, 8>) <= kIndexerV100HmmaSmemBytes<Tile>);
     auto& radix = *reinterpret_cast<Top512Storage<8, 8>*>(pipe);
     for (int t = start; t < min(start + Tile, a.width); ++t) {
         const int slot = b * a.width + t, visible = a.visible(slot);
@@ -43,11 +44,10 @@ __global__ __launch_bounds__(256) void indexer_mma_partition_v100(const __grid_c
 
 template <int Tile, bool Vector, class Arguments>
 void launch_score(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
-    constexpr int threads = Tile > 16 ? Tile * 8 : 128;
-    constexpr auto kernel = indexer_score_mma_kernel<Tile, Vector, Arguments>;
-    constexpr int bytes =
-        2 * kIndexerStageKeys<kIndexHeadDim> * kIndexHeadDim * sizeof(__nv_bfloat16);
-    const int shared = common::prepare_shared<bytes, kernel, true>();
+    constexpr int threads = Tile >= 16 ? 256 : 128;
+    constexpr auto kernel = indexer_score_v100_hmma_kernel<Tile, Vector, Arguments>;
+    constexpr int bytes   = static_cast<int>(kIndexerV100HmmaSmemBytes<Tile>);
+    const int shared      = common::prepare_shared<bytes, kernel, true>();
     kernel<<<plan.score_workers, threads, shared, stream>>>(a);
 }
 
@@ -71,9 +71,8 @@ void launch_scoring_window(Arguments a, IndexerPlan plan, IndexerWindowPlan wind
                            cudaStream_t stream) {
     if (plan.partition_scores_on_chip) {
         constexpr auto kernel = indexer_mma_partition_v100<Vector, Arguments>;
-        constexpr int bytes =
-            4 * kIndexerPartition * sizeof(float) +
-            2 * kIndexerStageKeys<kIndexHeadDim> * kIndexHeadDim * sizeof(__nv_bfloat16);
+        constexpr int bytes   = 4 * kIndexerPartition * sizeof(float) +
+                                static_cast<int>(kIndexerV100HmmaSmemBytes<4>);
         const int shared = common::prepare_shared<bytes, kernel, true>();
         const int splits  = plan.patch_nodes ? 2 : 1;
         const int per_row = (a.width + 3) / 4;

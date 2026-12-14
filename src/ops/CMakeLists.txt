@@ -11,7 +11,8 @@ if(NINFER_TARGET STREQUAL "v100")
     CUDA_RESOLVE_DEVICE_SYMBOLS OFF)
   # Some public Ops are self-contained non-RDC units. Retain their entry points
   # even when no other object inside this shared library calls them.
-  target_link_libraries(ninfer_ops PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,ninfer_ops_non_rdc>")
+  target_link_libraries(ninfer_ops PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,ninfer_ops_non_rdc>"
+                        CUDA::cublas)
   # CMake invokes the host linker directly, bypassing NVCC's large-fatbin
   # layout. Keep CUDA payloads after ordinary host code/data so x86-64
   # relative references remain in range even when device images exceed 2 GiB.

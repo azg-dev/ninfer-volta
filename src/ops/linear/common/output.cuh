@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/cuda/memory.cuh"
+#include "ops/common/numeric/convert.cuh"
 
 #include <cuda_bf16.h>
 
@@ -29,7 +30,7 @@ struct LinearBf16Output {
     }
 
     __device__ __forceinline__ void store(int row, int token, float value) const {
-        *at(row, token) = __float2bfloat16_rn(value);
+        *at(row, token) = common::bf16_rn(value);
     }
 
     __device__ __forceinline__ void store_vector(int row, int token, uint4 values) const {
@@ -44,7 +45,7 @@ struct LinearBf16StridedOutput {
 
     __device__ __forceinline__ void store(int row, int token, float value) const {
         data[static_cast<std::int64_t>(token) * leading_dim + row_begin + row] =
-            __float2bfloat16_rn(value);
+            common::bf16_rn(value);
     }
 };
 
@@ -81,7 +82,7 @@ struct LinearBf16SegmentOutput {
 
     __device__ __forceinline__ void store(int row, int token, float value) const {
         data[static_cast<std::int64_t>(token) * rows + row - parent_row_begin] =
-            __float2bfloat16_rn(value);
+            common::bf16_rn(value);
     }
 
     __device__ __forceinline__ void store_vector(int row, int token, uint4 values) const {

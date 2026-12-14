@@ -424,7 +424,7 @@ __global__ __launch_bounds__(256) void hc_down_reduce_v100_kernel(
         }
     }
     acc *= __bfloat162float(scales[row]) * 256.0f;
-    const __nv_bfloat16 u_bf = __float2bfloat16_rn(common::silu(acc * 0.25f));
+    const __nv_bfloat16 u_bf = common::bf16_rn(common::silu(acc * 0.25f));
     out_u[std::int64_t(tok) * kRank + row] = u_bf;
 
     // Fused prepare_bf16_to_fp16 for u[256]: eliminates a separate kernel launch + global reload.
@@ -725,7 +725,7 @@ __global__ __launch_bounds__(128, 4) void hc_up_hmma_small_v100_kernel(
             const float zv = __bfloat162float(z[std::int64_t(tok) * kTotal + w_r]);
             sum            = fmaf(common::sigmoid(dot), zv, sum);
         }
-        out_x[std::int64_t(tok) * kWidth + d] = __float2bfloat16_rn(sum * 0.25f);
+        out_x[std::int64_t(tok) * kWidth + d] = common::bf16_rn(sum * 0.25f);
     }
 }
 
@@ -896,7 +896,7 @@ __global__ __launch_bounds__(256, 2) void hc_up_prefill_v100_kernel(
             const float zv = __bfloat162float(z[std::int64_t(g_tok) * kTotal + w_r]);
             sum            = fmaf(common::sigmoid(dot), zv, sum);
         }
-        out_x[std::int64_t(g_tok) * kWidth + d] = __float2bfloat16_rn(sum * 0.25f);
+        out_x[std::int64_t(g_tok) * kWidth + d] = common::bf16_rn(sum * 0.25f);
     }
 }
 
@@ -1077,8 +1077,8 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
         const float s1 =
             partials[0 * kPartStride + tid + 128] + partials[1 * kPartStride + tid + 128] +
             partials[2 * kPartStride + tid + 128] + partials[3 * kPartStride + tid + 128];
-        u_bf[0][tid]       = __float2bfloat16_rn(common::silu(s0 * sc0 * 0.25f));
-        u_bf[0][tid + 128] = __float2bfloat16_rn(common::silu(s1 * sc1 * 0.25f));
+        u_bf[0][tid]       = common::bf16_rn(common::silu(s0 * sc0 * 0.25f));
+        u_bf[0][tid + 128] = common::bf16_rn(common::silu(s1 * sc1 * 0.25f));
     }
     if constexpr (Tokens > 1) {
         const auto* p1 = partials + 4 * kPartStride;
@@ -1086,8 +1086,8 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
                          p1[2 * kPartStride + tid] + p1[3 * kPartStride + tid];
         const float s1 = p1[0 * kPartStride + tid + 128] + p1[1 * kPartStride + tid + 128] +
                          p1[2 * kPartStride + tid + 128] + p1[3 * kPartStride + tid + 128];
-        u_bf[1][tid]       = __float2bfloat16_rn(common::silu(s0 * sc0 * 0.25f));
-        u_bf[1][tid + 128] = __float2bfloat16_rn(common::silu(s1 * sc1 * 0.25f));
+        u_bf[1][tid]       = common::bf16_rn(common::silu(s0 * sc0 * 0.25f));
+        u_bf[1][tid + 128] = common::bf16_rn(common::silu(s1 * sc1 * 0.25f));
     }
     if (blockIdx.x == 0 && j_out && tid < Tokens * kStreams) {
         const int t    = tid >> 2;
@@ -1132,8 +1132,8 @@ __global__ __launch_bounds__(128, 4) void hc_fused_reduce_up_gemv_v100_kernel(
         }
     }
     if (sub == 0) {
-        out_x[feat] = __float2bfloat16_rn(out0 * 0.25f);
-        if constexpr (Tokens > 1) out_x[kWidth + feat] = __float2bfloat16_rn(out1 * 0.25f);
+        out_x[feat] = common::bf16_rn(out0 * 0.25f);
+        if constexpr (Tokens > 1) out_x[kWidth + feat] = common::bf16_rn(out1 * 0.25f);
     }
     if (staged && tid < Tokens * kStreams) {
         const int t             = tid >> 2;
@@ -1432,7 +1432,7 @@ __global__ __launch_bounds__(128, 4) void hc_up_hmma_fused_v100_kernel(
             unsigned largest = 0u;
 #pragma unroll
             for (int i = 0; i < 16; ++i) {
-                const __nv_bfloat16 ub = __float2bfloat16_rn(common::silu(vals[i] * dsc[i]));
+                const __nv_bfloat16 ub = common::bf16_rn(common::silu(vals[i] * dsc[i]));
                 u_bf[i]                = ub;
                 largest = max(largest, unsigned(__bfloat16_as_ushort(ub)) & 0x7fffu);
             }
@@ -1572,7 +1572,7 @@ __global__ __launch_bounds__(128, 4) void hc_up_hmma_fused_v100_kernel(
             const float zv = __bfloat162float(z[std::int64_t(g_tok) * kTotal + w_r]);
             sum            = fmaf(common::sigmoid(dot), zv, sum);
         }
-        out_x[std::int64_t(g_tok) * kWidth + d] = __float2bfloat16_rn(sum * 0.25f);
+        out_x[std::int64_t(g_tok) * kWidth + d] = common::bf16_rn(sum * 0.25f);
     }
 }
 

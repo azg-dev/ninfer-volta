@@ -12,12 +12,36 @@ struct SegmentedOutput {
     __nv_bfloat16* data[Count]{};
     int rows[Count]{}, offset = 0, row_offset = 0;
 
+    __host__ bool aligned8() const noexcept {
+        if ((row_offset & 7) != 0) return false;
+        for (int i = 0; i < Count; ++i)
+            if ((rows[i] & 7) != 0) return false;
+        return true;
+    }
+
+    __device__ __forceinline__ void resolve_segment(int row, __nv_bfloat16*& base,
+                                                    std::int64_t& ld, int& local_row,
+                                                    int& tok_offset) const {
+        row += row_offset;
+        tok_offset = offset;
+#pragma unroll
+        for (int i = 0; i < Count; ++i) {
+            if (row < rows[i]) {
+                base      = data[i];
+                ld        = rows[i];
+                local_row = row;
+                return;
+            }
+            row -= rows[i];
+        }
+    }
+
     __device__ __forceinline__ void store(int row, int token, float value) const {
         row += row_offset;
 #pragma unroll
         for (int i = 0; i < Count; ++i) {
             if (row < rows[i]) {
-                data[i][std::int64_t(token + offset) * rows[i] + row] = __float2bfloat16_rn(value);
+                data[i][std::int64_t(token + offset) * rows[i] + row] = common::bf16_rn(value);
                 return;
             }
             row -= rows[i];
@@ -102,14 +126,27 @@ void dispatch_prepared_small(Operands p, Output output, Epilogue epilogue,
     }
 }
 
+void decode_weight_once(const Tensor& x, const Weight& w, half* decoded, cudaStream_t stream) {
+    if (w.layout == QuantLayout::VoltaQpn) {
+        if (w.qtype == QType::NVFP4)
+            launch_volta_decode_weight(VoltaPackedNvfp4{nvfp4_a16_operands(x, w)}, decoded, stream);
+        else
+            launch_volta_decode_weight(VoltaPackedFp8{fp8_a16_operands(x, w)}, decoded, stream);
+    } else if (w.qtype == QType::NVFP4) {
+        launch_volta_decode_weight(nvfp4_a16_operands(x, w), decoded, stream);
+    } else {
+        launch_volta_decode_weight(fp8_a16_operands(x, w), decoded, stream);
+    }
+}
+
 template <bool Paired, class Operands, class Output, class Epilogue>
 void launch_operands(Operands p, Output output, Epilogue epilogue,
                      VoltaPreparedActivation prepared, VoltaLinearScratch scratch,
                      cudaStream_t stream) {
     if (p.tokens >= 128) {
-        launch_volta_prepared_gemm<Paired>(p, output, epilogue, prepared,
-                                           static_cast<half*>(scratch.weights), scratch.results,
-                                           stream);
+        launch_volta_prepared_gemm_predecoded<Paired>(
+            p, output, epilogue, prepared, static_cast<const half*>(scratch.weights),
+            scratch.results, stream);
     } else if (p.tokens <= 8) {
         dispatch_prepared_small<1, Paired>(p, output, epilogue, prepared, scratch, stream);
     } else {
@@ -158,6 +195,8 @@ void project_outputs(const Tensor& x, const Weight& w, std::span<const Tensor> o
             weight.qdata  = static_cast<const unsigned char*>(w.qdata) + std::int64_t(first) * w.k;
             weight.scales = static_cast<const __nv_bfloat16*>(w.scales) + first;
         }
+        if (x.ne[1] >= 128)
+            decode_weight_once(x, weight, static_cast<half*>(scratch.weights), stream);
         for (int begin = 0; begin < x.ne[1]; begin += kVoltaTokenCapacity) {
             const Tensor tile = x.slice(1, begin, std::min(x.ne[1] - begin, kVoltaTokenCapacity));
             output.offset     = begin;
@@ -188,6 +227,7 @@ void volta_linear_projection(const Tensor& x, const Weight& w, std::span<const T
 
 void volta_linear_add(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                       cudaStream_t stream) {
+    if (x.ne[1] >= 128) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
     for (int begin = 0; begin < x.ne[1]; begin += kVoltaTokenCapacity) {
         const int count   = std::min(x.ne[1] - begin, kVoltaTokenCapacity);
         const Tensor tile = x.slice(1, begin, count);
@@ -199,6 +239,7 @@ void volta_linear_add(const Tensor& x, const Weight& w, Tensor& out, VoltaLinear
 
 void volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                          cudaStream_t stream) {
+    if (x.ne[1] >= 128) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
     for (int begin = 0; begin < x.ne[1]; begin += kVoltaTokenCapacity) {
         const int count   = std::min(x.ne[1] - begin, kVoltaTokenCapacity);
         const Tensor tile = x.slice(1, begin, count);

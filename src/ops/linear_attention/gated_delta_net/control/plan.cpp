@@ -26,9 +26,7 @@ constexpr std::array kN64K2048{
     Route{128, 1024, mma(64, 8)},         Route{1025, 2048, mma(64, 4)},
     Route{2049, 4096, mma(64, 2)},        Route{4097, kLast, mma(64, 1)},
 #elif NINFER_TARGET_V100
-    Route{1, 32, {Kernel::TiledGemv, 1}}, Route{33, 127, mma(64, 16)},
-    Route{128, 1024, mma(64, 8)},         Route{1025, 2048, mma(64, 4)},
-    Route{2049, 4096, mma(64, 2)},        Route{4097, kLast, mma(64, 1)},
+    Route{1, 32, {Kernel::TiledGemv, 1}}, Route{33, kLast, mma(32, 1)},
 #else
     Route{1, 4, {Kernel::TiledGemv, 1}}, Route{5, 12, {Kernel::TiledGemv, 2}},
     Route{13, 48, mma(32, 16)},          Route{49, 192, mma(64, 8)},

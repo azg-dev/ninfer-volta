@@ -1368,8 +1368,8 @@ __global__ void finish_routed_shared(const float* __restrict__ routed,
             v.z += r_hi.x;
             v.w += r_hi.y;
         }
-        alignas(8) const __nv_bfloat162 packed[2]{__floats2bfloat162_rn(v.x, v.y),
-                                                  __floats2bfloat162_rn(v.z, v.w)};
+        alignas(8) const __nv_bfloat162 packed[2]{common::bf16x2_rn(v.x, v.y),
+                                                  common::bf16x2_rn(v.z, v.w)};
         common::store_vec(output.data + idx, common::load_vec<uint2>(packed));
     } else {
         common::store_vec(output.data + idx, v);
@@ -1600,7 +1600,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
                 const int ge    = tok_e * 32 + v100_moe_pcol32(tok_e, local);
                 const int ue    = tok_e * 32 + v100_moe_pcol32(tok_e, local + 16);
                 shared_prod[std::int64_t(token) * I + row] =
-                    __float2bfloat16_rn(common::silu(partial[0][ge]) * partial[0][ue]);
+                    common::bf16_rn(common::silu(partial[0][ge]) * partial[0][ue]);
             }
         }
     } else {
@@ -1633,7 +1633,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
                     const float uv = common::warp_reduce_sum(u_acc[t]) * u_sc;
                     if (lane == 0)
                         shared_prod[std::int64_t(tok0 + t) * I + row] =
-                            __float2bfloat16_rn(common::silu(gv) * uv);
+                            common::bf16_rn(common::silu(gv) * uv);
                 }
             }
         }
@@ -1820,7 +1820,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
             const int row          = int(blockIdx.x) * 32 + loc_e;
             const std::int64_t idx = std::int64_t(token) * H + row;
             shared_out[idx] =
-                __float2bfloat16_rn(smem.dn.partial[0][tok_e * 32 + v100_moe_pcol32(tok_e, loc_e)]);
+                common::bf16_rn(smem.dn.partial[0][tok_e * 32 + v100_moe_pcol32(tok_e, loc_e)]);
             if (routed_sum) routed_sum[idx] = 0.0f;
         }
     } else {
@@ -1848,7 +1848,7 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
                     const float val = common::warp_reduce_sum(acc[t]) * sc;
                     if (lane == 0) {
                         const std::int64_t idx = std::int64_t(tok0 + t) * H + row;
-                        shared_out[idx]        = __float2bfloat16_rn(val);
+                        shared_out[idx]        = common::bf16_rn(val);
                         if (routed_sum) routed_sum[idx] = 0.0f;
                     }
                 }

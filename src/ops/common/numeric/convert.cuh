@@ -68,10 +68,40 @@ __device__ __forceinline__ unsigned int8x2_to_bf16x2_bits(unsigned values) {
     return result.bits;
 }
 
+// Bit-exact FP32 -> BF16 round-to-nearest-even matching __float2bfloat16_rn for all 2^32 binary32
+// inputs, avoiding cuda_bf16.hpp's multi-branch software fallback on sm_70.
+__device__ __forceinline__ std::uint32_t bf16_bits_rn(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const std::uint32_t u = __float_as_uint(x);
+    const std::uint32_t r = (u + 0x7FFFU + ((u >> 16) & 1U)) >> 16;
+    return (u & 0x7FFFFFFFU) > 0x7F800000U ? 0x7FFFU : r;
+#else
+    const __nv_bfloat16 b = __float2bfloat16_rn(x);
+    return load_vec<std::uint16_t>(&b);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat16 bf16_rn(float x) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const std::uint16_t bits = static_cast<std::uint16_t>(bf16_bits_rn(x));
+    return load_vec<__nv_bfloat16>(&bits);
+#else
+    return __float2bfloat16_rn(x);
+#endif
+}
+
+__device__ __forceinline__ __nv_bfloat162 bf16x2_rn(float lo, float hi) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const std::uint32_t packed = bf16_bits_rn(lo) | (bf16_bits_rn(hi) << 16);
+    return load_vec<__nv_bfloat162>(&packed);
+#else
+    return __floats2bfloat162_rn(lo, hi);
+#endif
+}
+
 __device__ __forceinline__ std::uint32_t pack_bf16x2(float lo, float hi) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
-    const __nv_bfloat162 packed = __floats2bfloat162_rn(lo, hi);
-    return load_vec<std::uint32_t>(&packed);
+    return bf16_bits_rn(lo) | (bf16_bits_rn(hi) << 16);
 #else
     std::uint32_t out;
     const std::uint32_t lo_bits = __float_as_uint(lo);
@@ -243,7 +273,7 @@ __device__ __forceinline__ void store_state_scalar(StateT* destination, float va
     if constexpr (std::is_same_v<StateT, float>)
         *destination = value;
     else
-        *destination = __float2bfloat16_rn(value);
+        *destination = bf16_rn(value);
 }
 
 __device__ __forceinline__ __half2 half2_from_bits(std::uint32_t bits) {

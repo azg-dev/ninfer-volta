@@ -3,6 +3,8 @@
 #include "core/platform.h"
 #if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
 #    include "ops/linear/kernels/bf16/bf16_template_launch.cuh"
+#elif NINFER_TARGET_V100
+#    include "ops/linear/kernels/bf16/bf16_a16_volta_hmma.cuh"
 #endif
 #include "ops/common/numeric/convert.cuh"
 #include "ops/moe/kernels/cuda/routing/router_mma.cuh"
@@ -244,6 +246,11 @@ void launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
 #if NINFER_TARGET_RTX5090 || NINFER_TARGET_SPARK
     } else if constexpr (S::hidden == 2048) {
         launch_router_h2048(x, control, storage.scores, stream);
+#elif NINFER_TARGET_V100
+    } else if constexpr (S::hidden == 2048 || S::hidden == 2560) {
+        const auto p = bf16_a16_operands(x, control);
+        const LinearFloatTileOutput<S::score_rows> out{storage.scores, 0, 0};
+        launch_bf16_volta_hmma(p, out, LinearIdentityEpilogue{}, stream);
 #endif
     } else {
         if (plan.mma_rows == 64) {

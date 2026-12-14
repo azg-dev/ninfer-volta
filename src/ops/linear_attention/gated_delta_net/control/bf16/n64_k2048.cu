@@ -1,6 +1,9 @@
 #include "ops/linear_attention/gated_delta_net/control/kernels/mma_launch.cuh"
 #include "ops/linear_attention/gated_delta_net/control/kernels/gemv.cuh"
 #include "core/platform.h"
+#if NINFER_TARGET_V100
+#    include "ops/linear_attention/gated_delta_net/control/v100/hmma_n64_k2048.cuh"
+#endif
 
 namespace ninfer::ops::detail::gdn_control {
 namespace {
@@ -19,6 +22,15 @@ void launch_tiled_gemv(const Inputs& in, GdnControlOutputs out, cudaStream_t str
 
 void launch_n64_k2048(const Inputs& in, GdnControlOutputs out, Plan plan, Scratch scratch,
                       CudaExecutionView e) {
+#if NINFER_TARGET_V100
+    if (plan.kernel == Kernel::TiledGemv) {
+        const int t = in.x.ne[1];
+        if (t == 1) return launch_tiled_gemv<1, 256>(in, out, e.stream());
+        if (t <= 4) return launch_tiled_gemv<4, 256>(in, out, e.stream());
+        return launch_tiled_gemv<8, 256>(in, out, e.stream());
+    }
+    return launch_n64_k2048_v100_hmma(in, out, e.stream());
+#endif
     if (plan.kernel == Kernel::TiledGemv) {
 #if NINFER_TARGET_SPARK
         if (plan.tile_cols == 2) return launch_tiled_gemv<2, 128>(in, out, e.stream());
@@ -39,28 +51,6 @@ void launch_n64_k2048(const Inputs& in, GdnControlOutputs out, Plan plan, Scratc
         } else if (!launch_mma<Wide, 2>(in, out, scratch, e)) {
             (void)launch_mma<Wide, 1>(in, out, {}, e);
         }
-        return;
-    }
-#elif NINFER_TARGET_V100
-    if (plan.kernel == Kernel::TiledGemv) {
-        const int t = in.x.ne[1];
-        const auto launch = [&]<int Cols>() {
-            tiled_gemv_kernel<32, 2048, Cols, 256>
-                <<<dim3(64, (t + Cols - 1) / Cols), 256, 0, e.stream()>>>(
-                    static_cast<const __nv_bfloat16*>(in.x.data),
-                    static_cast<const __nv_bfloat16*>(in.a),
-                    static_cast<const __nv_bfloat16*>(in.b),
-                    static_cast<const float*>(in.a_log.data),
-                    static_cast<const float*>(in.dt_bias.data), static_cast<float*>(out.g.data),
-                    static_cast<float*>(out.beta.data), t);
-        };
-        if (t == 1)
-            launch.template operator()<1>();
-        else if (t <= 4)
-            launch.template operator()<4>();
-        else
-            launch.template operator()<8>();
-        CUDA_CHECK(cudaGetLastError());
         return;
     }
 #endif
