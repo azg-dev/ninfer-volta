@@ -511,12 +511,26 @@ __device__ __forceinline__ void volta_qpn_mma_rr(float (&d)[8], unsigned a0, uns
                  : "r"(a0), "r"(a1), "r"(b0), "r"(b1));
 }
 
-// Branchless FP8 E4M3 quad -> 2x FP16 pairs scaled by 2^-8 (exact for all finite E4M3 codes).
+// Branchless FP8 E4M3 quad -> 2x FP16 pairs scaled by 2^-8 (4 ALU insts/half2, zero IMAD.SHL).
 __device__ __forceinline__ void fp8_u32_to_half2_u32(unsigned word, unsigned& h0, unsigned& h1) {
-    const unsigned b01 = __byte_perm(word, 0u, 0x4140);
-    const unsigned b23 = __byte_perm(word, 0u, 0x4342);
-    h0                 = ((b01 & 0x00800080u) << 8) | ((b01 & 0x007f007fu) << 7);
-    h1                 = ((b23 & 0x00800080u) << 8) | ((b23 & 0x007f007fu) << 7);
+    const unsigned b01 = __byte_perm(word, 0u, 0x1404);
+    const unsigned b23 = __byte_perm(word, 0u, 0x3424);
+    h0                 = (b01 & 0x80008000u) | ((b01 & 0x7f007f00u) >> 1);
+    h1                 = (b23 & 0x80008000u) | ((b23 & 0x7f007f00u) >> 1);
+}
+
+__device__ __forceinline__ float fast_exp2i(int e) {
+    if (e < -126) return 0.0f;
+    return __uint_as_float(unsigned(min(e, 127) + 127) << 23);
+}
+
+__device__ __forceinline__ __half encode_vs_h16(std::uint8_t code, bool ok, int u_tile) {
+    if (!ok) return __ushort_as_half(0u);
+    if (code == 255u) return __float2half_rn(CUDART_NAN_F);
+    const int e = int(code) - 119 + u_tile;
+    if (e < -24) return __ushort_as_half(0u);
+    if (e >= -14) return __ushort_as_half(static_cast<unsigned short>((e + 15) << 10));
+    return __ushort_as_half(static_cast<unsigned short>(1u << (e + 24)));
 }
 
 __device__ __forceinline__ float ue8m0_k_scale_256(std::uint8_t code) {
@@ -675,7 +689,8 @@ struct VoltaQuadStorage {
     alignas(16) std::uint8_t bufV[N * KvLd];           //  4,352 B
     alignas(16) unsigned sp16[Warps * 8 * 8];          //  1,024 B
     alignas(16) float ks[N][2];                        //    128 B
-    alignas(16) std::uint8_t vs_raw[2][2][N];          //     64 B ([buf][group][key])
+    alignas(16) __half vs_h16[2][2][N];                //    128 B ([buf][group][key] pre-scaled FP16)
+    alignas(16) int u_tile[2][2];                      //     16 B ([buf][group] tile exponent)
     alignas(16) std::int64_t addr_k[N / 4];            //     32 B
     alignas(16) std::int64_t addr_v[N / 4];            //     32 B
     alignas(16) std::int64_t addr_ks[N / 4];           //     32 B
@@ -844,29 +859,33 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
         if (lane == 0) s.row_present = rp;
     };
 
-    const int r0 = tid >> 4; // 0..7
-    const int r1 = r0 + 8;   // 8..15
-    const int ch = tid & 15; // 0..15 (16B chunks -> 256B/row)
+    const int r0                = tid >> 4; // 0..7
+    const int r1                = r0 + 8;   // 8..15
+    const int ch                = tid & 15; // 0..15 (16B chunks -> 256B/row)
+    const auto* key_base_ch     = a.key.data + ch * 16;
+    const auto* val_base_ch     = a.value.data + ch * 16;
+    const std::int64_t k_off0   = (r0 & 3) * a.key.row;
+    const std::int64_t k_off1   = (r1 & 3) * a.key.row;
+    const std::int64_t v_off0   = (r0 & 3) * a.value.row;
+    const std::int64_t v_off1   = (r1 & 3) * a.value.row;
+    const int b0_idx            = r0 >> 2;
+    const int b1_idx            = r1 >> 2;
 
     auto fetch_tile = [&](uint4& k0_out, uint4& k1_out, uint4& v0_out, uint4& v1_out,
                           std::uint8_t& ks0, std::uint8_t& ks1, std::uint8_t& vs0,
-                          std::uint8_t& vs1, unsigned& vmask_out) {
+                          std::uint8_t& vs1, bool& vs_ok, unsigned& vmask_out) {
         const unsigned rp = s.row_present;
         vmask_out         = s.valid_mask[warp];
         if ((rp >> r0) & 1u) {
-            const int b0 = r0 >> 2, o0 = r0 & 3;
-            k0_out = load_u16_bytes<Vector>(a.key.data + s.addr_k[b0] + o0 * a.key.row + ch * 16);
-            v0_out =
-                load_u16_bytes<Vector>(a.value.data + s.addr_v[b0] + o0 * a.value.row + ch * 16);
+            k0_out = load_u16_bytes<Vector>(key_base_ch + s.addr_k[b0_idx] + k_off0);
+            v0_out = load_u16_bytes<Vector>(val_base_ch + s.addr_v[b0_idx] + v_off0);
         } else {
             k0_out = make_uint4(0u, 0u, 0u, 0u);
             v0_out = make_uint4(0u, 0u, 0u, 0u);
         }
         if ((rp >> r1) & 1u) {
-            const int b1 = r1 >> 2, o1 = r1 & 3;
-            k1_out = load_u16_bytes<Vector>(a.key.data + s.addr_k[b1] + o1 * a.key.row + ch * 16);
-            v1_out =
-                load_u16_bytes<Vector>(a.value.data + s.addr_v[b1] + o1 * a.value.row + ch * 16);
+            k1_out = load_u16_bytes<Vector>(key_base_ch + s.addr_k[b1_idx] + k_off1);
+            v1_out = load_u16_bytes<Vector>(val_base_ch + s.addr_v[b1_idx] + v_off1);
         } else {
             k1_out = make_uint4(0u, 0u, 0u, 0u);
             v1_out = make_uint4(0u, 0u, 0u, 0u);
@@ -874,6 +893,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
         if (warp == 0) {
             const int sr = lane & 15;
             const bool ok = ((rp >> sr) & 1u) != 0u;
+            vs_ok         = ok;
             if (lane < 16) {
                 if (ok) {
                     const auto base = s.addr_ks[sr >> 2] + (sr & 3) * a.key_scale.row;
@@ -896,6 +916,32 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
         }
     };
 
+    constexpr int kKeepExponent = -(1 << 30);
+    auto deposit_scales_warp0 = [&](int ns, std::uint8_t ks0, std::uint8_t ks1, std::uint8_t vs0,
+                                    std::uint8_t vs1, bool ok) {
+        const int sr = lane & 15;
+        int mv0      = (lane >= 16 && ok && vs0 != 255u) ? int(vs0) : -1;
+        int mv1      = (lane >= 16 && ok && vs1 != 255u) ? int(vs1) : -1;
+#pragma unroll
+        for (int off = 8; off > 0; off >>= 1) {
+            mv0 = max(mv0, __shfl_xor_sync(0xffffffffu, mv0, off));
+            mv1 = max(mv1, __shfl_xor_sync(0xffffffffu, mv1, off));
+        }
+        if (lane < 16) {
+            s.ks[sr][0] = ue8m0_k_scale_256(ks0);
+            s.ks[sr][1] = ue8m0_k_scale_256(ks1);
+        } else {
+            const int u0        = mv0 >= 0 ? (129 - mv0) : kKeepExponent;
+            const int u1        = mv1 >= 0 ? (129 - mv1) : kKeepExponent;
+            s.vs_h16[ns][0][sr] = encode_vs_h16(vs0, ok, mv0 >= 0 ? u0 : 0);
+            s.vs_h16[ns][1][sr] = encode_vs_h16(vs1, ok, mv1 >= 0 ? u1 : 0);
+            if (lane == 16) {
+                s.u_tile[ns][0] = u0;
+                s.u_tile[ns][1] = u1;
+            }
+        }
+    };
+
     constexpr float scale = common::kLog2E / 16;
     float o[8][8]{};
     OnlineSoftmaxRow state_my;
@@ -905,11 +951,22 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
     const int q_row     = warp * 8 + pos;
     const int key_b     = key_half * 8 + pos;
     const int vflip     = 8 * k_half;
+    const auto* k_row_p = s.bufK + key_b * KvLd + k_half * 128;
     const auto* vbase   = s.bufV + (lane & 3) * KvLd + qp * 64 + 4 * hi;
     auto* kst0          = reinterpret_cast<uint4*>(s.bufK + r0 * KvLd) + ch;
     auto* kst1          = reinterpret_cast<uint4*>(s.bufK + r1 * KvLd) + ch;
     auto* vst0          = reinterpret_cast<uint4*>(s.bufV + r0 * KvLd) + ch;
     auto* vst1          = reinterpret_cast<uint4*>(s.bufV + r1 * KvLd) + ch;
+
+    // Precompute swizzled Q pointers (8 chunks of 16 halves across 128 dims of k_half).
+    const std::uint16_t* qptr0[8];
+    const std::uint16_t* qptr1[8];
+#pragma unroll
+    for (int d_blk = 0; d_blk < 8; ++d_blk) {
+        const int d  = k_half * 128 + d_blk * 16;
+        qptr0[d_blk] = s.q + q_row * 256 + common::swizzle_xor_64(q_row, d);
+        qptr1[d_blk] = s.q + q_row * 256 + common::swizzle_xor_64(q_row, d + 8);
+    }
 
     if (num_tiles > 0) {
         if (warp == 0) resolve_tile(low_tile);
@@ -917,20 +974,12 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
 
         uint4 nk0, nk1, pv0, pv1;
         std::uint8_t nks0 = 0u, nks1 = 0u, nvs0 = 0u, nvs1 = 0u;
+        bool nvs_ok        = false;
         unsigned cur_valid = 0u;
-        fetch_tile(nk0, nk1, pv0, pv1, nks0, nks1, nvs0, nvs1, cur_valid);
+        fetch_tile(nk0, nk1, pv0, pv1, nks0, nks1, nvs0, nvs1, nvs_ok, cur_valid);
         *kst0 = nk0;
         *kst1 = nk1;
-        if (warp == 0) {
-            const int sr = lane & 15;
-            if (lane < 16) {
-                s.ks[sr][0] = ue8m0_k_scale_256(nks0);
-                s.ks[sr][1] = ue8m0_k_scale_256(nks1);
-            } else {
-                s.vs_raw[0][0][sr] = nvs0;
-                s.vs_raw[0][1][sr] = nvs1;
-            }
-        }
+        if (warp == 0) deposit_scales_warp0(0, nks0, nks1, nvs0, nvs1, nvs_ok);
         __syncthreads();
         if (num_tiles > 1 && warp == 0) resolve_tile(low_tile + 1);
         __syncthreads();
@@ -945,25 +994,36 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
 
             if (active_tile) {
                 // QK: k_half = 0 computes dims 0..127 (group 0), k_half = 1 computes 128..255 (group 1).
+                // Batch 2 d_blks (8 FP8 words -> 8 HMMA) to overlap LDS + decode with tensor cores.
                 float score[8]{};
-                const auto* k_row_ptr = s.bufK + key_b * KvLd + k_half * 128;
 #pragma unroll
-                for (int d_blk = 0; d_blk < 8; ++d_blk) {
-                    const int d    = k_half * 128 + d_blk * 16;
-                    const uint4 kw = *reinterpret_cast<const uint4*>(k_row_ptr + d_blk * 16);
-                    const uint4 q0 = *reinterpret_cast<const uint4*>(
-                        s.q + q_row * 256 + common::swizzle_xor_64(q_row, d));
-                    const uint4 q1 = *reinterpret_cast<const uint4*>(
-                        s.q + q_row * 256 + common::swizzle_xor_64(q_row, d + 8));
-                    unsigned h0, h1;
-                    fp8_u32_to_half2_u32(kw.x, h0, h1);
-                    volta_qpn_mma(score, q0.x, q0.y, h0, h1);
-                    fp8_u32_to_half2_u32(kw.y, h0, h1);
-                    volta_qpn_mma(score, q0.z, q0.w, h0, h1);
-                    fp8_u32_to_half2_u32(kw.z, h0, h1);
-                    volta_qpn_mma(score, q1.x, q1.y, h0, h1);
-                    fp8_u32_to_half2_u32(kw.w, h0, h1);
-                    volta_qpn_mma(score, q1.z, q1.w, h0, h1);
+                for (int dp = 0; dp < 4; ++dp) {
+                    unsigned kcode[8], qa[16];
+#pragma unroll
+                    for (int di = 0; di < 2; ++di) {
+                        const int d_blk = 2 * dp + di;
+                        const uint4 kw  = *reinterpret_cast<const uint4*>(k_row_p + d_blk * 16);
+                        const uint4 q0  = *reinterpret_cast<const uint4*>(qptr0[d_blk]);
+                        const uint4 q1  = *reinterpret_cast<const uint4*>(qptr1[d_blk]);
+                        kcode[4 * di + 0] = kw.x;
+                        kcode[4 * di + 1] = kw.y;
+                        kcode[4 * di + 2] = kw.z;
+                        kcode[4 * di + 3] = kw.w;
+                        qa[8 * di + 0]    = q0.x;
+                        qa[8 * di + 1]    = q0.y;
+                        qa[8 * di + 2]    = q0.z;
+                        qa[8 * di + 3]    = q0.w;
+                        qa[8 * di + 4]    = q1.x;
+                        qa[8 * di + 5]    = q1.y;
+                        qa[8 * di + 6]    = q1.z;
+                        qa[8 * di + 7]    = q1.w;
+                    }
+                    unsigned klo[8], khi[8];
+#pragma unroll
+                    for (int j = 0; j < 8; ++j) fp8_u32_to_half2_u32(kcode[j], klo[j], khi[j]);
+#pragma unroll
+                    for (int j = 0; j < 8; ++j)
+                        volta_qpn_mma(score, qa[2 * j], qa[2 * j + 1], klo[j], khi[j]);
                 }
 
                 // Apply UE8M0 group scale once per key.
@@ -1009,8 +1069,8 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 al_a                 = k_half ? other_al : my_al;
                 al_b                 = k_half ? my_al : other_al;
 
-                unsigned* sp_warp             = s.sp16 + warp * 64;
-                sp_warp[sm_row * 8 + sm_h2_0] = common::pack_f16x2(p0, p1);
+                unsigned* sp_warp                 = s.sp16 + warp * 64;
+                sp_warp[sm_row * 8 + sm_h2_0]     = common::pack_f16x2(p0, p1);
                 sp_warp[sm_row * 8 + sm_h2_0 + 2] = common::pack_f16x2(p2, p3);
             }
 
@@ -1019,28 +1079,18 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
             unsigned next_valid = 0u;
             const bool more     = (t + 1) < num_tiles;
             if (more) {
-                fetch_tile(nk0, nk1, nv0, nv1, nks0, nks1, nvs0, nvs1, next_valid);
+                fetch_tile(nk0, nk1, nv0, nv1, nks0, nks1, nvs0, nvs1, nvs_ok, next_valid);
             }
             __syncthreads(); // #1: bufV ready for PV; bufK/ks/addr_* done for QK & prefetch.
 
             if (active_tile) {
-                const uint4 vs_u4 =
-                    *reinterpret_cast<const uint4*>(s.vs_raw[t & 1][k_half]);
-                const unsigned vs_w[4]{vs_u4.x, vs_u4.y, vs_u4.z, vs_u4.w};
-                int max_vs = 0;
-#pragma unroll
-                for (int k = 0; k < 16; ++k) {
-                    if ((cur_valid >> k) & 1u) {
-                        const int vcode = int((vs_w[k >> 2] >> ((k & 3) * 8)) & 0xffu);
-                        if (vcode != 255) max_vs = max(max_vs, vcode);
-                    }
-                }
-                const int u_ideal = 129 - max_vs;
-                const int cur_top = max_vs - 119 + u_cur;
-                const int u_next  = (first_active || cur_top > 14 || cur_top < 2) ? u_ideal : u_cur;
+                const int u_slot = s.u_tile[t & 1][k_half];
+                const int u_tile = (u_slot == kKeepExponent) ? u_cur : u_slot;
+                const int du     = u_tile - u_cur;
+                const int u_next = (first_active || du > 3 || du < -3) ? u_tile : u_cur;
 
                 if (!first_active) {
-                    const float du_s  = (u_next == u_cur) ? 1.0f : ldexpf(1.0f, u_next - u_cur);
+                    const float du_s  = (u_next == u_cur) ? 1.0f : fast_exp2i(u_next - u_cur);
                     const float eff_a = al_a * du_s;
                     const float eff_b = al_b * du_s;
                     if (__any_sync(0xffffffffu, eff_a != 1.0f || eff_b != 1.0f)) {
@@ -1054,33 +1104,22 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 u_cur        = u_next;
                 first_active = false;
 
+                // Branchless FP16 probability * pre-scaled FP16 v_scale (zero branches/BSSY!).
                 const unsigned* sp_warp = s.sp16 + warp * 64;
                 const uint4 pa0         = *reinterpret_cast<const uint4*>(sp_warp + pos * 8);
                 const uint4 pa1         = *reinterpret_cast<const uint4*>(sp_warp + pos * 8 + 4);
                 const unsigned pa[8]{pa0.x, pa0.y, pa0.z, pa0.w, pa1.x, pa1.y, pa1.z, pa1.w};
-
-                const auto scale_p_pair = [&](unsigned p_h2, unsigned vs_pair) -> unsigned {
-                    const float2 pf = __half22float2(*reinterpret_cast<const half2*>(&p_h2));
-                    const int c0    = int(vs_pair & 0xffu);
-                    const int c1    = int((vs_pair >> 8) & 0xffu);
-                    const int e0    = c0 - 119 + u_cur;
-                    const int e1    = c1 - 119 + u_cur;
-                    const float s0  = (c0 == 255)   ? CUDART_NAN_F
-                                      : (e0 < -126) ? 0.0f
-                                                    : __uint_as_float(unsigned(min(e0, 127) + 127) << 23);
-                    const float s1  = (c1 == 255)   ? CUDART_NAN_F
-                                      : (e1 < -126) ? 0.0f
-                                                    : __uint_as_float(unsigned(min(e1, 127) + 127) << 23);
-                    const half2 h   = __floats2half2_rn(pf.x * s0, pf.y * s1);
-                    return *reinterpret_cast<const unsigned*>(&h);
-                };
-
+                const uint4 vq0 = *reinterpret_cast<const uint4*>(s.vs_h16[t & 1][k_half]);
+                const uint4 vq1 = *reinterpret_cast<const uint4*>(s.vs_h16[t & 1][k_half] + 8);
+                const unsigned vq[8]{vq0.x, vq0.y, vq0.z, vq0.w, vq1.x, vq1.y, vq1.z, vq1.w};
+                const __half2 pk2 = __float2half2_rn(fast_exp2i(u_next - u_tile));
                 unsigned a_frag[4][2];
 #pragma unroll
-                for (int st = 0; st < 4; ++st) {
-                    const unsigned vw = vs_w[st];
-                    a_frag[st][0]     = scale_p_pair(pa[2 * st], vw);
-                    a_frag[st][1]     = scale_p_pair(pa[2 * st + 1], vw >> 16);
+                for (int h2 = 0; h2 < 8; ++h2) {
+                    const __half2 av =
+                        __hmul2(__hmul2(*reinterpret_cast<const __half2*>(&pa[h2]), pk2),
+                                *reinterpret_cast<const __half2*>(&vq[h2]));
+                    a_frag[h2 >> 1][h2 & 1] = *reinterpret_cast<const unsigned*>(&av);
                 }
 
                 // PV: 8 dim blocks x 4 key steps = 32 row.row HMMA (0-way bank conflict via vflip).
@@ -1115,17 +1154,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 *kst1 = nk1;
                 pv0   = nv0;
                 pv1   = nv1;
-                if (warp == 0) {
-                    const int sr = lane & 15;
-                    if (lane < 16) {
-                        s.ks[sr][0] = ue8m0_k_scale_256(nks0);
-                        s.ks[sr][1] = ue8m0_k_scale_256(nks1);
-                    } else {
-                        const int ns       = (t + 1) & 1;
-                        s.vs_raw[ns][0][sr] = nvs0;
-                        s.vs_raw[ns][1][sr] = nvs1;
-                    }
-                }
+                if (warp == 0) deposit_scales_warp0((t + 1) & 1, nks0, nks1, nvs0, nvs1, nvs_ok);
                 if (warp == 0 && (t + 2) < num_tiles) resolve_tile(low_tile + t + 2);
                 cur_valid = next_valid;
                 __syncthreads(); // #2: next K/ks/vs/addr ready & all warps done with bufV.
