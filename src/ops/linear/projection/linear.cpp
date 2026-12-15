@@ -1,3 +1,4 @@
+#include "core/platform.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
@@ -97,6 +98,9 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::q8_dispatch(x, w, out, policy, stream);
         return;
     case QType::BF16:
+#if NINFER_TARGET_V100
+        if (detail::try_launch_v100_bf16_cublas(x, w, out, workspace, stream)) return;
+#endif
         detail::bf16_dispatch(x, w, out, policy, stream);
         return;
     case QType::NVFP4:

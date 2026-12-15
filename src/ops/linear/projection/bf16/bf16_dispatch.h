@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/arena.h"
+#include "core/platform.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/kernels/bf16/bf16_launch.h"
@@ -13,5 +15,10 @@ Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, Li
 
 void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                    cudaStream_t stream);
+
+#if NINFER_TARGET_V100
+bool try_launch_v100_bf16_cublas(const Tensor& x, const Weight& weight, Tensor& out,
+                                 MemoryArena* workspace, cudaStream_t stream);
+#endif
 
 } // namespace ninfer::ops::detail

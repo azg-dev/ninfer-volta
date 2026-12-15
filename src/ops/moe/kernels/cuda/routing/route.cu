@@ -5,6 +5,7 @@
 #    include "ops/linear/kernels/bf16/bf16_template_launch.cuh"
 #elif NINFER_TARGET_V100
 #    include "ops/linear/kernels/bf16/bf16_a16_volta_hmma.cuh"
+#    include "ops/linear/kernels/bf16/v100/bf16_cublas.h"
 #endif
 #include "ops/common/numeric/convert.cuh"
 #include "ops/moe/kernels/cuda/routing/router_mma.cuh"
@@ -247,6 +248,12 @@ void launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
     } else if constexpr (S::hidden == 2048) {
         launch_router_h2048(x, control, storage.scores, stream);
 #elif NINFER_TARGET_V100
+    } else if (tokens >= 128 && (S::hidden == 2048 || S::hidden == 2560) &&
+               v100_bf16_cublas::launch_v100_bf16_cublas_f32(
+                   input, weights, storage.scores, S::control_rows, tokens, S::hidden,
+                   S::score_rows, storage.cublas_scratch, storage.cublas_bytes,
+                   v100_router_cublas_max_slice(S::experts), stream)) {
+        // Executed via V100 exact power-of-2 scaled cuBLAS FP16 HMMA.
     } else if (tokens > 640 && (S::hidden == 2048 || S::hidden == 2560)) {
         const auto p = bf16_a16_operands(x, control);
         const LinearFloatTileOutput<S::score_rows> out{storage.scores, 0, 0};

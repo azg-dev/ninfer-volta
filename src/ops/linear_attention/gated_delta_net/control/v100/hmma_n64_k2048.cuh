@@ -92,6 +92,7 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
                                   float& err_l1) {
         const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
         __align__(16) half2 h[4];
+        unsigned bad = 0u;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const unsigned lo = words[j] & 0x7fffu;
@@ -99,12 +100,22 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
             const float2 f    = common::bf16x2_bits_to_float2(words[j]);
             h[j]              = __floats2half2_rn(f.x * 64.0f, f.y * 64.0f);
             max_u             = max(max_u, max(lo, hi));
-            if (__builtin_expect(lo >= 0x4480u || hi >= 0x4480u, false)) {
-                ovf = 1u;
-            } else if (__builtin_expect((lo != 0u && lo < 0x3400u) || (hi != 0u && hi < 0x3400u),
-                                        false)) {
-                const float2 hf = __half22float2(h[j]);
-                err_l1 += fabsf(f.x - hf.x * (1.0f / 64.0f)) + fabsf(f.y - hf.y * (1.0f / 64.0f));
+            bad |= unsigned((lo != 0u && (lo - 0x3400u) >= 0x1080u) ||
+                            (hi != 0u && (hi - 0x3400u) >= 0x1080u));
+        }
+        if (__builtin_expect(bad != 0u, false)) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned lo = words[j] & 0x7fffu;
+                const unsigned hi = (words[j] >> 16) & 0x7fffu;
+                if (lo >= 0x4480u || hi >= 0x4480u) {
+                    ovf = 1u;
+                } else if ((lo != 0u && lo < 0x3400u) || (hi != 0u && hi < 0x3400u)) {
+                    const float2 f  = common::bf16x2_bits_to_float2(words[j]);
+                    const float2 hf = __half22float2(h[j]);
+                    err_l1 +=
+                        fabsf(f.x - hf.x * (1.0f / 64.0f)) + fabsf(f.y - hf.y * (1.0f / 64.0f));
+                }
             }
         }
         common::store_vec(dst, *reinterpret_cast<const uint4*>(h));
@@ -113,6 +124,7 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
     const auto conv_store_x = [&](half* dst, uint4 raw) {
         const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
         __align__(16) half2 h[4];
+        unsigned bad = 0u;
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
             const unsigned lo = words[j] & 0x7fffu;
@@ -120,12 +132,22 @@ __global__ __launch_bounds__(128, 4) void n64_k2048_volta_hmma_kernel(
             const float2 f    = common::bf16x2_bits_to_float2(words[j]);
             h[j]              = __floats2half2_rn(f.x * 16.0f, f.y * 16.0f);
             x_max             = max(x_max, max(lo, hi));
-            if (__builtin_expect(lo >= 0x4580u || hi >= 0x4580u, false)) {
-                x_ovf = 1u;
-            } else if (__builtin_expect((lo != 0u && lo < 0x3500u) || (hi != 0u && hi < 0x3500u),
-                                        false)) {
-                const float2 hf = __half22float2(h[j]);
-                dx_l1 += fabsf(f.x - hf.x * (1.0f / 16.0f)) + fabsf(f.y - hf.y * (1.0f / 16.0f));
+            bad |= unsigned((lo != 0u && (lo - 0x3500u) >= 0x1080u) ||
+                            (hi != 0u && (hi - 0x3500u) >= 0x1080u));
+        }
+        if (__builtin_expect(bad != 0u, false)) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned lo = words[j] & 0x7fffu;
+                const unsigned hi = (words[j] >> 16) & 0x7fffu;
+                if (lo >= 0x4580u || hi >= 0x4580u) {
+                    x_ovf = 1u;
+                } else if ((lo != 0u && lo < 0x3500u) || (hi != 0u && hi < 0x3500u)) {
+                    const float2 f  = common::bf16x2_bits_to_float2(words[j]);
+                    const float2 hf = __half22float2(h[j]);
+                    dx_l1 +=
+                        fabsf(f.x - hf.x * (1.0f / 16.0f)) + fabsf(f.y - hf.y * (1.0f / 16.0f));
+                }
             }
         }
         common::store_vec(dst, *reinterpret_cast<const uint4*>(h));
