@@ -249,5 +249,5 @@ if __name__ == "__main__":
         if sys.argv[2].startswith("dense"):
             dense(path, replay=sys.argv[2] == "dense-gpu")
         else:
-            fixture(path, legacy=True)
+            fixture(path, legacy=True, ple_shards=2)
         sys.exit(subprocess.run([sys.argv[1], str(path), sys.argv[2]]).returncode)

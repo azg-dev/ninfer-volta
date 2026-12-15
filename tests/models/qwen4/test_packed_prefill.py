@@ -40,8 +40,10 @@ def text_resources():
     }
 
 
-def fixture(path, legacy=False):
+def fixture(path, legacy=False, ple_shards=1):
     h, vocab = 128, 257
+    assert 16 % ple_shards == 0
+    rows_per_shard = 16 // ple_shards
     config = dict(
         architectures=["Qwen4MoeForCausalLM"], model_type="qwen4_moe_text",
         hidden_act="silu", output_gate_type="sigmoid", tie_word_embeddings=False,
@@ -53,8 +55,9 @@ def fixture(path, legacy=False):
         indexer_kv_heads=1, indexer_head_dim=2, indexer_compress_ratio=4, indexer_budget=16,
         num_experts=1, num_experts_per_tok=1, moe_intermediate_size=h,
         shared_expert_intermediate_size=h, num_hidden_layers=1,
-        layer_types=["indexed_attention"], ple_layer_ids=[0], ple_shard_shape=[16, 160],
-        eos_token_id=256, split_ngram_parts=1, ple_embed_dim=2560, ngram_size=3,
+        layer_types=["indexed_attention"], ple_layer_ids=[0],
+        ple_shard_shape=[rows_per_shard, 160],
+        eos_token_id=256, split_ngram_parts=ple_shards, ple_embed_dim=2560, ngram_size=3,
         heads_per_ngram=8, ple_conv_kernel_size=4, ple_conv_dilation=1,
         rope_parameters=dict(rope_type="default", rope_theta=10000, partial_rotary_factor=1,
                              mrope_interleaved=True, mrope_section=[1, 0, 0]),
@@ -111,8 +114,18 @@ def fixture(path, legacy=False):
     for name in ("norm_key", "norm_query", "norm_conv"):
         weight(ple + name, (h,))
     weight(ple + "convolution", (4, h))
-    specs.append(TensorSpec("table", (16, 160), "nf4_g16_e4m3fn", "row_paged_g16_4k_v1"))
-    bindings[ple + "table"] = {"object": "table"}
+    if ple_shards == 1:
+        specs.append(TensorSpec("table", (16, 160), "nf4_g16_e4m3fn", "row_paged_g16_4k_v1"))
+        bindings[ple + "table"] = {"object": "table"}
+    else:
+        parts = []
+        for idx in range(ple_shards):
+            obj_id = f"table/{idx}"
+            specs.append(
+                TensorSpec(obj_id, (rows_per_shard, 160), "nf4_g16_e4m3fn", "row_paged_g16_4k_v1")
+            )
+            parts.append({"object": obj_id, "range": [0, rows_per_shard * 160]})
+        bindings[ple + "table"] = {"parts": parts}
     if legacy:
         second = "text/layers/1/"
         config.update(num_hidden_layers=2, layer_types=["indexed_attention", "linear_attention"])
@@ -139,7 +152,7 @@ def fixture(path, legacy=False):
             data = resources.get(name)
             if data is None:
                 # Set the single matrix divisor of each quantized table or expert bank.
-                data = bytes(obj.bytes - 4) + struct.pack("<f", 1) if name in {"table", "gu", "down"} else bytes(obj.bytes)
+                data = bytes(obj.bytes - 4) + struct.pack("<f", 1) if (name == "table" or name.startswith("table/") or name in {"gu", "down"}) else bytes(obj.bytes)
             writer.write_object(name, data)
 
 

@@ -115,4 +115,6 @@ set_tests_properties(ninfer_qwen4_dflash2_real_test PROPERTIES
 
 ninfer_add_test(ninfer_ple_bf16_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/ple/test_bf16.cpp"
-  LIBRARIES ninfer_model_loading)
+  LIBRARIES ninfer_model_execution)
+set_tests_properties(ninfer_ple_bf16_test PROPERTIES
+  ENVIRONMENT "CUDA_VISIBLE_DEVICES=" TIMEOUT 60)

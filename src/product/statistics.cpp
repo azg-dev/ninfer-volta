@@ -297,9 +297,20 @@ Json startup_resources_json(const EngineDescription& description, const StartupR
     }
     Json result{{"ranks", std::move(ranks)},
                 {"total_allocations", allocations_json(sum_allocations(snapshot.ranks))}};
-    if (const auto& ple = startup.load.ple)
-        result["ple"] = {{"placement", resolved_ple_placement_name(ple->placement)},
-                         {"table_bytes", ple->table_bytes}};
+    if (const auto& ple = startup.load.ple) {
+        Json ple_json{{"placement", resolved_ple_placement_name(ple->placement)},
+                      {"table_bytes", ple->table_bytes}};
+        if (!ple->external_path.empty()) {
+            ple_json["source"]          = "external";
+            ple_json["precision"]       = "bf16";
+            ple_json["external_path"]   = ple->external_path.string();
+            ple_json["payload_bytes"]   = ple->payload_bytes;
+            ple_json["rows"]            = ple->rows;
+            ple_json["row_width"]       = ple->row_width;
+            ple_json["declared_sha256"] = ple->declared_sha256;
+        }
+        result["ple"] = std::move(ple_json);
+    }
     if (startup.speculative) {
         const auto& s         = *startup.speculative;
         result["speculative"] = {{"backend", speculative_backend_name(s.backend)},

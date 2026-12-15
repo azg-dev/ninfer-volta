@@ -55,10 +55,12 @@ private:
     std::vector<WeightCandidate> placements_;
     std::shared_ptr<const moe::Plan> offload_;
     const artifact::Reader& reader_;
+    std::unique_ptr<artifact::Reader> external_reader_;
     std::shared_ptr<const ModelDefinition> definition_;
     std::shared_ptr<const execution::ModelProfile> disk_profile_, host_profile_, device_profile_;
     mutable std::shared_ptr<const ple::disk::Table> disk_table_;
     std::size_t host_table_bytes_ = 0, device_table_bytes_ = 0;
+    std::uint64_t ple_read_bytes_ = 0;
 };
 
 class ParallelStartup;

@@ -34,7 +34,8 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
                               std::shared_ptr<const ModelDefinition> definition, Device cuda,
                               std::optional<Device> main_experts,
                               std::optional<ple::Placement> placement,
-                              std::shared_ptr<const ple::disk::Table> table) {
+                              std::shared_ptr<const ple::disk::Table> table,
+                              const artifact::Reader* external_ple) {
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("model definition belongs to another artifact");
     if (!definition->config().text.ple)
@@ -42,7 +43,14 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
     else if (!placement)
         throw artifact::ArtifactError("missing local Qwen4 PLE placement");
     if (placement) definition->ple_parameters().require_placement(*placement);
-    if (placement == ple::Placement::Host) ple::require_host_placement();
+    if (placement == ple::Placement::Host) {
+        ple::require_host_placement();
+        const auto& params = definition->ple_parameters();
+        if (params.row.bf16() &&
+            (!external_ple || !params.external_artifact_id ||
+             external_ple->artifact_id() != *params.external_artifact_id))
+            throw artifact::ArtifactError("BF16 PLE requires its matching external table reader");
+    }
     const auto expert_device = main_experts.value_or(cuda);
     if (cuda.type() != DeviceType::CUDA ||
         (expert_device != cuda && expert_device != Device::cpu()))
@@ -71,6 +79,7 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
     auto storage = artifact::plan_materialization(reader, requests);
     ResolvedLoadPlan out(reader, std::move(definition), std::move(storage), std::move(devices),
                          std::move(banks), std::move(table));
+    out.external_ple_        = external_ple;
     out.rank_.ple_placement  = placement;
     out.device_ple_requests_ = std::move(device_ple);
     return out;
@@ -78,9 +87,10 @@ ResolvedLoadPlan resolve_load(const artifact::Reader& reader,
 
 ResolvedLoadPlan resolve_rank_load(const artifact::Reader& reader,
                                    std::shared_ptr<const ModelDefinition> definition, RankPlan rank,
-                                   Device device) {
+                                   Device device, const artifact::Reader* external_ple) {
     if (rank.size == 1)
-        return resolve_load(reader, std::move(definition), device, {}, rank.ple_placement);
+        return resolve_load(reader, std::move(definition), device, {}, rank.ple_placement, {},
+                            external_ple);
     if (!definition || definition->artifact_id() != reader.artifact_id())
         throw artifact::ArtifactError("rank definition belongs to another artifact");
     if (definition->config().text.ple)
@@ -117,7 +127,10 @@ std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&& plan, DeviceCon
         switch (*plan.rank_.ple_placement) {
         case ple::Placement::Host: {
             const auto& params = definition->ple_parameters();
-            table.emplace<ple::host::Table>(params.external ? *params.external : *plan.reader_, params);
+            if (params.row.bf16() && !plan.external_ple_)
+                throw artifact::ArtifactError("BF16 PLE requires its matching external table reader");
+            table.emplace<ple::host::Table>(params.row.bf16() ? *plan.external_ple_ : *plan.reader_,
+                                            params);
             break;
         }
         case ple::Placement::Disk:

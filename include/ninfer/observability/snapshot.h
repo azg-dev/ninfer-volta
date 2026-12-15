@@ -140,8 +140,10 @@ struct PleLoadSummary {
     ResolvedPlePlacement placement;
     std::uint64_t table_bytes;
     std::filesystem::path external_path{};
-    std::uint64_t rows = 0;
-    std::uint32_t row_width = 0;
+    std::uint64_t payload_bytes = 0;
+    std::uint64_t rows          = 0;
+    std::uint32_t row_width     = 0;
+    std::string declared_sha256{};
 };
 
 struct LoadSummary {

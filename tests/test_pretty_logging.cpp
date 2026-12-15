@@ -1,5 +1,7 @@
+#include "product/logging/configuration.h"
 #include "product/logging/logging.h"
 #include "product/logging/startup_log.h"
+#include "product/statistics.h"
 
 #include <spdlog/logger.h>
 
@@ -244,5 +246,67 @@ int main() {
     }
     failures +=
         check(tool_output == "engine ready\nerror: failed\n", "tool pretty prefix mismatch");
+
+    // Verify external BF16 PLE log formatting and structured telemetry JSON.
+    ninfer::LoadSummary load{};
+    load.ple = ninfer::PleLoadSummary{
+        .placement       = ninfer::ResolvedPlePlacement::Host,
+        .table_bytes     = 40960921600ULL,
+        .external_path   = "/tmp/engram.ninfer",
+        .payload_bytes   = 40960917504ULL,
+        .rows            = 160003584ULL,
+        .row_width       = 128,
+        .declared_sha256 = std::string(64, 'a'),
+    };
+    std::string ple_output, ple_debug_output;
+    {
+        StderrCapture capture;
+        {
+            ninfer::product::LoggingRuntime logging(
+                {.logger_name  = "ninfer",
+                 .color        = ninfer::product::LogColorMode::Never,
+                 .presentation = ninfer::product::LogPresentation::Tool});
+            ninfer::product::log_ple_placement(*logging.logger(), load);
+            logging.flush();
+        }
+        ple_output = capture.finish();
+    }
+    {
+        StderrCapture capture;
+        {
+            ninfer::product::LoggingRuntime logging(
+                {.logger_name  = "ninfer",
+                 .level        = ninfer::product::LogLevel::Debug,
+                 .color        = ninfer::product::LogColorMode::Never,
+                 .presentation = ninfer::product::LogPresentation::Tool});
+            ninfer::product::log_ple_placement(*logging.logger(), load);
+            logging.flush();
+        }
+        ple_debug_output = capture.finish();
+    }
+    failures +=
+        check(line_count(ple_output) == 1 &&
+                  ple_output.find("PLE placement: host (external BF16, payload 38.1 GiB / backing "
+                                  "38.1 GiB, 160003584 rows x 128, /tmp/engram.ninfer)") !=
+                      std::string::npos,
+              "external BF16 PLE log line mismatch");
+    failures += check(line_count(ple_debug_output) == 2 &&
+                          ple_debug_output.find("PLE declared table_sha256: " +
+                                                std::string(64, 'a')) != std::string::npos,
+                      "external BF16 PLE debug digest log mismatch");
+    ninfer::EngineDescription desc{};
+    ninfer::StartupReport report{};
+    report.load = load;
+    ninfer::EngineSnapshot snapshot{};
+    const auto resources = ninfer::product::startup_resources_json(desc, report, snapshot);
+    const auto& ple_json = resources.at("ple");
+    failures += check(ple_json.at("placement") == "host" && ple_json.at("source") == "external" &&
+                          ple_json.at("precision") == "bf16" &&
+                          ple_json.at("external_path") == "/tmp/engram.ninfer" &&
+                          ple_json.at("payload_bytes") == 40960917504ULL &&
+                          ple_json.at("table_bytes") == 40960921600ULL &&
+                          ple_json.at("rows") == 160003584ULL && ple_json.at("row_width") == 128 &&
+                          ple_json.at("declared_sha256") == std::string(64, 'a'),
+                      "external BF16 PLE startup_resources_json mismatch");
     return failures == 0 ? 0 : 1;
 }

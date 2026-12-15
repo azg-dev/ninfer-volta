@@ -38,16 +38,18 @@ private:
     friend ResolvedLoadPlan resolve_load(const artifact::Reader&,
                                          std::shared_ptr<const ModelDefinition>, Device,
                                          std::optional<Device>, std::optional<ple::Placement>,
-                                         std::shared_ptr<const ple::disk::Table>);
+                                         std::shared_ptr<const ple::disk::Table>,
+                                         const artifact::Reader*);
     friend ResolvedLoadPlan resolve_rank_load(const artifact::Reader&,
                                               std::shared_ptr<const ModelDefinition>, RankPlan,
-                                              Device);
+                                              Device, const artifact::Reader*);
     friend std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                          const StartupObserver*);
     ResolvedLoadPlan(const artifact::Reader&, std::shared_ptr<const ModelDefinition>,
                      artifact::MaterializationPlan, std::vector<Device>, std::vector<Device>,
                      std::shared_ptr<const ple::disk::Table>);
     const artifact::Reader* reader_;
+    const artifact::Reader* external_ple_ = nullptr;
     std::shared_ptr<const ModelDefinition> definition_;
     artifact::MaterializationPlan materialization_;
     std::vector<Device> devices_, bank_devices_;
@@ -63,11 +65,13 @@ private:
 resolve_load(const artifact::Reader&, std::shared_ptr<const ModelDefinition>, Device,
              std::optional<Device> main_experts            = {},
              std::optional<ple::Placement> placement       = ple::Placement::Disk,
-             std::shared_ptr<const ple::disk::Table> table = {});
+             std::shared_ptr<const ple::disk::Table> table = {},
+             const artifact::Reader* external_ple          = nullptr);
 [[nodiscard]] std::unique_ptr<ModelShard> materialize_model(ResolvedLoadPlan&&, DeviceContext&,
                                                             const StartupObserver* = nullptr);
 [[nodiscard]] ResolvedLoadPlan resolve_rank_load(const artifact::Reader&,
                                                  std::shared_ptr<const ModelDefinition>, RankPlan,
-                                                 Device);
+                                                 Device,
+                                                 const artifact::Reader* external_ple = nullptr);
 
 } // namespace ninfer::models::qwen4

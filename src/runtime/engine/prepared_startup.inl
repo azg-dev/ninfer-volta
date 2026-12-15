@@ -30,7 +30,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     }();
     auto preparation       = setup.preparation(local_reader, options, *device);
     const auto requirement = preparation->memory();
-    const auto initial     = device_memory_snapshot(device->device());
+    const auto initial     = planning_memory_snapshot(device->device());
     StartupMemoryBudget budget(initial, device_budget(initial.available_bytes()),
                                options.memory_headroom_bytes, requirement.host_reservation_bytes);
     const auto available = budget.planning_available(initial);
@@ -49,7 +49,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     }();
     preparation->materialize();
     device->synchronize();
-    const auto after_weights = device_memory_snapshot(device->device());
+    const auto after_weights = planning_memory_snapshot(device->device());
     const auto calibrate = [&] {
         StartupPhaseScope phase(options.startup_observer, StartupPhase::CudaGraphCalibration);
         preparation->prepare_probe();
@@ -101,7 +101,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
             calibrate();
             baseline_graphs = preparation->graph_memory();
         }
-        const auto snapshot = device_memory_snapshot(device->device());
+        const auto snapshot = planning_memory_snapshot(device->device());
         const auto baseline = resolve(snapshot);
         preparation->select_narrow_targets(true, narrow_graphs);
         narrow = true;
@@ -115,8 +115,8 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
     const auto prepare_description = [&] {
         StartupPhaseScope phase(options.startup_observer, StartupPhase::ProgramInitialize);
         for (unsigned attempt = 0; attempt < 2; ++attempt) {
-            capacity = gated_capacity(device_memory_snapshot(device->device()));
-            const auto before = device_memory_snapshot(device->device());
+            capacity = gated_capacity(planning_memory_snapshot(device->device()));
+            const auto before = planning_memory_snapshot(device->device());
             std::optional<DeviceMemorySnapshot> ready;
             std::exception_ptr allocation_error;
             try {
@@ -127,7 +127,7 @@ build_prepared_local_model(const artifact::Reader& reader, EngineOptions& option
                 session.emplace(
                     setup.session(described, options.context_cache.checkpoint_interval));
                 device->synchronize();
-                ready = device_memory_snapshot(device->device());
+                ready = planning_memory_snapshot(device->device());
                 if (budget.fits(*ready)) {
                     described.budget.limit_bytes            = budget.limit();
                     described.budget.headroom_bytes         = budget.headroom();

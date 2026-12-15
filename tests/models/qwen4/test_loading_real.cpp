@@ -8,7 +8,11 @@
 #include "core/platform.h"
 
 #include <chrono>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <thread>
 #include <sys/resource.h>
@@ -95,6 +99,93 @@ void ple_budget(const artifact::Reader& reader, DeviceContext& device) {
     }
     std::cout << "Qwen4 PLE startup: Auto Host, Auto Disk, explicit rejection and locked Host "
                  "replan passed\n";
+
+    // External BF16 Startup planning check using a 0-block sparse table matching this artifact
+    // (Startup::plan reads 0 payload bytes, so this exercises the full 38.15 GiB budget path
+    // without allocating 38 GiB of RAM or disk).
+    {
+        auto pattern =
+            (std::filesystem::temp_directory_path() / "ninfer-qwen4-bf16-plan-XXXXXX").string();
+        std::vector<char> buf(pattern.begin(), pattern.end());
+        buf.push_back('\0');
+        char* created = ::mkdtemp(buf.data());
+        require(created != nullptr, "mkdtemp failed for external BF16 startup test");
+        struct Cleanup {
+            std::filesystem::path dir;
+            ~Cleanup() {
+                std::error_code ec;
+                std::filesystem::remove_all(dir, ec);
+            }
+        } cleanup{created};
+        const auto ext_path      = cleanup.dir / "table.ninfer";
+        const auto& def          = *startup.definition();
+        const auto& c            = def.config().text;
+        const auto& main_ple     = def.ple_parameters();
+        const auto payload_bytes = main_ple.rows * main_ple.row.elements * 2ULL;
+        using test::artifact_fixture::Json;
+        Json cfg{{"architectures", {"Qwen4ExpNgramTable"}},
+                 {"model_type", "qwen4_exp_ngram"},
+                 {"vocab_size", c.vocabulary},
+                 {"eos_token_id", c.eos},
+                 {"ngram_size", 3},
+                 {"heads_per_ngram", 8},
+                 {"row_width", main_ple.row.elements},
+                 {"rows", main_ple.rows},
+                 {"multipliers", main_ple.hash.multipliers},
+                 {"head_vocab", main_ple.hash.vocab_sizes},
+                 {"head_offset", main_ple.hash.offsets},
+                 {"format", "bf16"},
+                 {"table_sha256", std::string(64, 'a')}};
+        Json tensor{{"id", "weight/000000"},
+                    {"kind", "tensor"},
+                    {"shape", {main_ple.rows, main_ple.row.elements}},
+                    {"format", "bf16"},
+                    {"layout", "contiguous_le_v1"},
+                    {"offset", 0},
+                    {"bytes", payload_bytes}};
+        Json dir{{"components", {{"ngram", {{"config", cfg}}}}},
+                 {"objects", Json::array({tensor})},
+                 {"bindings", {{"ngram/table", {{"object", "weight/000000"}}}}},
+                 {"uses", Json::array()},
+                 {"files", Json::array({{{"path", nullptr}, {"payload_bytes", payload_bytes}}})}};
+        const auto text         = dir.dump();
+        const std::uint64_t len = text.size();
+        require(len + artifact::kHeaderBytes <= 4096, "external BF16 directory exceeds 4 KiB");
+        std::array<std::byte, artifact::kHeaderBytes> hdr{};
+        std::copy(artifact::kEntryMagic.begin(), artifact::kEntryMagic.end(), hdr.begin());
+        std::memcpy(hdr.data() + 8, &len, sizeof(len));
+        hdr[16] = std::byte{0x77};
+        std::ofstream out(ext_path, std::ios::binary | std::ios::trunc);
+        out.write(reinterpret_cast<const char*>(hdr.data()), hdr.size());
+        out << text;
+        out.close();
+        std::filesystem::resize_file(ext_path, 4096 + payload_bytes);
+
+        EngineOptions ext_opts    = options;
+        ext_opts.ple_placement    = PlePlacement::Auto;
+        ext_opts.ngram_table_path = ext_path;
+        const q4::Startup ext_startup(reader, reader, ext_opts, device.device());
+        const auto bf16_bytes =
+            q4::ple::host::Table::memory_bytes(ext_startup.definition()->ple_parameters());
+        // Pre-materialization: Auto selects Host when ample, and rejects when below table + 8 GiB.
+        const auto ext_ample = ext_startup.plan(device, ext_opts, resident, gpu_offer,
+                                                kHostReserveBytes + bf16_bytes + 4 * GiB);
+        require(ext_ample && ext_ample->preparation.ple_placement == Placement::Host,
+                "external BF16 Auto did not select Host with ample offer");
+        bool ext_rejected = false;
+        try {
+            (void)ext_startup.plan(device, ext_opts, resident, gpu_offer,
+                                   kHostReserveBytes + bf16_bytes - 1);
+        } catch (const HostRamBudgetError&) { ext_rejected = true; }
+        require(ext_rejected, "external BF16 Startup::plan did not charge pending 38.15 GiB table");
+        // Post-materialization replan with tight 9 GiB offer succeeds (no double charge).
+        const auto ext_after = ext_startup.plan(device, ext_opts, resident, gpu_offer, tight,
+                                                &ext_ample->preparation);
+        require(ext_after && ext_after->preparation.ple_placement == Placement::Host,
+                "external BF16 post-materialization replan double-charged table");
+        std::cout << "Qwen4 external BF16 PLE startup: Auto Host, pending-table budget and "
+                     "post-materialization replan passed\n";
+    }
 #endif
 }
 

@@ -137,12 +137,13 @@ const char* resolved_ple_placement_name(ResolvedPlePlacement placement) {
 void log_ple_placement(spdlog::logger& logger, const LoadSummary& load) {
     if (!load.ple) return;
     if (!load.ple->external_path.empty()) {
-        logger.info("PLE source: external ({})", load.ple->external_path.string());
-        logger.info("PLE precision: BF16");
-        logger.info("PLE placement: Host");
-        logger.info("PLE table bytes: {}", load.ple->rows * load.ple->row_width * 2);
-        logger.info("PLE rows: {}", load.ple->rows);
-        logger.info("PLE row width: {}", load.ple->row_width);
+        logger.info("PLE placement: {} (external BF16, payload {} / backing {}, {} rows x {}, {})",
+                    resolved_ple_placement_name(load.ple->placement),
+                    format_pretty_bytes(load.ple->payload_bytes),
+                    format_pretty_bytes(load.ple->table_bytes), load.ple->rows,
+                    load.ple->row_width, format_pretty_text(load.ple->external_path.string()));
+        if (!load.ple->declared_sha256.empty())
+            logger.debug("PLE declared table_sha256: {}", load.ple->declared_sha256);
         return;
     }
     logger.info("PLE placement: {} ({})", resolved_ple_placement_name(load.ple->placement),

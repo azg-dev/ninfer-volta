@@ -1,15 +1,99 @@
 #include "artifact/fixture.h"
+#include "core/platform.h"
+#include "models/qwen4/ple/placement.h"
 #include "models/qwen4/startup.h"
 #include "models/qwen4/execution/ffn.h"
 #include "models/qwen4/program/internal.h"
 
+#include <cerrno>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <vector>
 
 using namespace ninfer;
 namespace q4 = models::qwen4;
 using test::artifact_fixture::require;
 
 namespace {
+struct OwnedTempDir {
+    std::filesystem::path root;
+
+    OwnedTempDir() {
+        auto pattern =
+            (std::filesystem::temp_directory_path() / "ninfer-qwen4-bf16-XXXXXX").string();
+        std::vector<char> buf(pattern.begin(), pattern.end());
+        buf.push_back('\0');
+        char* created = ::mkdtemp(buf.data());
+        if (!created)
+            throw std::runtime_error(std::string("mkdtemp failed: ") + std::strerror(errno));
+        root = created;
+    }
+
+    ~OwnedTempDir() {
+        std::error_code ec;
+        if (!root.empty()) std::filesystem::remove_all(root, ec);
+    }
+};
+
+void write_external_bf16_table(const std::filesystem::path& path, const q4::ModelDefinition& def,
+                               const std::string& sha, std::uint8_t tag,
+                               std::span<const std::uint16_t> words = {}) {
+    const auto& c            = def.config().text;
+    const auto& main_ple     = def.ple_parameters();
+    const auto payload_bytes = main_ple.rows * main_ple.row.elements * 2ULL;
+    using test::artifact_fixture::Json;
+    Json cfg{{"architectures", {"Qwen4ExpNgramTable"}},
+             {"model_type", "qwen4_exp_ngram"},
+             {"vocab_size", c.vocabulary},
+             {"eos_token_id", c.eos},
+             {"ngram_size", 3},
+             {"heads_per_ngram", 8},
+             {"row_width", main_ple.row.elements},
+             {"rows", main_ple.rows},
+             {"multipliers", main_ple.hash.multipliers},
+             {"head_vocab", main_ple.hash.vocab_sizes},
+             {"head_offset", main_ple.hash.offsets},
+             {"format", "bf16"},
+             {"table_sha256", sha}};
+    Json tensor{{"id", "weight/000000"},
+                {"kind", "tensor"},
+                {"shape", {main_ple.rows, main_ple.row.elements}},
+                {"format", "bf16"},
+                {"layout", "contiguous_le_v1"},
+                {"offset", 0},
+                {"bytes", payload_bytes}};
+    Json dir{{"components", {{"ngram", {{"config", cfg}}}}},
+             {"objects", Json::array({tensor})},
+             {"bindings", {{"ngram/table", {{"object", "weight/000000"}}}}},
+             {"uses", Json::array()},
+             {"files", Json::array({{{"path", nullptr}, {"payload_bytes", payload_bytes}}})}};
+    const auto text         = dir.dump();
+    const std::uint64_t len = text.size();
+    require(len + artifact::kHeaderBytes <= 4096, "external fixture directory too big");
+    std::array<std::byte, artifact::kHeaderBytes> hdr{};
+    std::copy(artifact::kEntryMagic.begin(), artifact::kEntryMagic.end(), hdr.begin());
+    std::memcpy(hdr.data() + 8, &len, sizeof(len));
+    for (std::size_t i = 0; i < 16; ++i)
+        hdr[16 + i] = static_cast<std::byte>(tag + static_cast<std::uint8_t>(i * 5));
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(hdr.data()), hdr.size());
+    out << text;
+    if (!words.empty()) {
+        require(words.size() * sizeof(std::uint16_t) == payload_bytes,
+                "external BF16 fixture payload size mismatch");
+        out.seekp(4096);
+        out.write(reinterpret_cast<const char*>(words.data()),
+                  static_cast<std::streamsize>(payload_bytes));
+        out.close();
+    } else {
+        out.close();
+        std::filesystem::resize_file(path, 4096 + payload_bytes);
+    }
+}
+
 int check_dense_gpu(const artifact::Reader& reader, std::shared_ptr<const q4::ModelDefinition> def,
                     std::shared_ptr<const q4::execution::ModelProfile> profile) {
     int count = 0;
@@ -121,12 +205,133 @@ int main(int argc, char** argv) {
                         table.shards.front().row_begin == 0 &&
                         table.shards.front().pages.device == device.device(),
                     "single rank Device PLE materialization");
+            if constexpr (NINFER_SHARED_PHYSICAL_MEMORY == 0) {
+                OwnedTempDir tmp;
+                const auto ext_path = tmp.root / "bf16.ninfer";
+                const auto& ple_p   = def->ple_parameters();
+                std::vector<std::uint16_t> words(ple_p.rows * ple_p.row.elements);
+                for (std::size_t i = 0; i < words.size(); ++i)
+                    words[i] = static_cast<std::uint16_t>((i * 257 + 0x3f80) & 0xffffU);
+                write_external_bf16_table(ext_path, *def, std::string(64, 'c'), 0x63, words);
+                std::unique_ptr<q4::ModelShard> host_shard;
+                {
+                    artifact::Reader ext_reader(ext_path, artifact::DirectoryRole::NgramTable);
+                    auto def_bf16 = q4::read_definition(reader, models::load_options(o),
+                                                        &ext_reader);
+                    auto resolved = q4::resolve_load(reader, def_bf16, device.device(), {},
+                                                     q4::ple::Placement::Host, {}, &ext_reader);
+                    host_shard    = q4::materialize_model(std::move(resolved), device);
+                }
+                // External reader is now destroyed; unlink the file to verify zero open-FD
+                // dependency on the materialized ModelShard.
+                std::filesystem::remove(ext_path);
+                const auto* host_ple = std::get_if<q4::ple::host::Table>(&host_shard->ple_table());
+                require(host_ple != nullptr && host_ple->row_geometry().bf16() &&
+                            host_ple->read_bytes() == words.size() * sizeof(std::uint16_t),
+                        "GPU materialize_model did not build external BF16 host::Table");
+                std::vector<std::uint16_t> row_out(ple_p.row.elements);
+                for (std::uint32_t r = 0; r < ple_p.rows; ++r) {
+                    host_ple->decode_row(r, row_out);
+                    require(std::equal(row_out.begin(), row_out.end(),
+                                       words.begin() + std::size_t(r) * ple_p.row.elements),
+                            "materialized external BF16 host::Table row mismatch");
+                }
+            }
             return 0;
         }
         if (!dense) {
             require(c.is_moe() && c.ple && def->expert_banks().size() == c.layers.size() &&
-                        !def->ple_parameters().shards.empty(),
-                    "legacy MoE/PLE binding");
+                        def->ple_parameters().shards.size() == 2,
+                    "legacy MoE/PLE binding (expected 2 embedded shards)");
+            OwnedTempDir tmp;
+            const auto ext_a = tmp.root / "bf16-a.ninfer";
+            const auto ext_b = tmp.root / "bf16-b.ninfer";
+            write_external_bf16_table(ext_a, *def, std::string(64, 'a'), 0x21);
+            write_external_bf16_table(ext_b, *def, std::string(64, 'b'), 0x42);
+
+            artifact::Reader r_a(ext_a, artifact::DirectoryRole::NgramTable);
+            artifact::Reader r_b(ext_b, artifact::DirectoryRole::NgramTable);
+            auto def_a = q4::read_definition(reader, models::load_options(o), &r_a);
+            auto def_b = q4::read_definition(reader, models::load_options(o), &r_b);
+
+            // Embedded divisor read accounting must retain both embedded NF4 shards (8 B vs 4 B).
+            require(def_a->ple_parameters().shards.size() == 1 &&
+                        def_a->resource_stats().read_bytes == def->resource_stats().read_bytes,
+                    "external BF16 definition lost embedded NF4 divisor read bytes");
+            // Prefill signatures distinguish embedded NF4 and distinct external digests.
+            const auto sig_nf4 = q4::prefill_signature(*def, nullptr, 4096);
+            const auto sig_a   = q4::prefill_signature(*def_a, nullptr, 4096);
+            const auto sig_b   = q4::prefill_signature(*def_b, nullptr, 4096);
+            require(sig_nf4 != sig_a && sig_a != sig_b && sig_nf4 != sig_b,
+                    "prefill_signature failed to differentiate external BF16 digests");
+            // Single-rank auto selects Host; multi-rank rejects external BF16.
+            const auto rp1 = q4::plan_single_rank(*def_a);
+            require(rp1.ple_placement == q4::ple::Placement::Host && rp1.ple_shards.size == 1,
+                    "single-rank external BF16 plan_single_rank did not select Host");
+            DeploymentOptions two_ranks;
+            two_ranks.parallel.tp = 2;
+            two_ranks.nodes       = {{.id = 0, .artifact = argv[1]}};
+            two_ranks.ranks       = {{.rank = 0, .node = 0, .device = 0},
+                                     {.rank = 1, .node = 0, .device = 1}};
+            test::artifact_fixture::rejects<std::invalid_argument>(
+                [&] { (void)q4::plan_parallel(*def_a, two_ranks); },
+                "multi-rank BF16 accepted by plan_parallel");
+            auto multi_rank          = rp1;
+            multi_rank.size          = 2;
+            multi_rank.ple_placement = q4::ple::Placement::Device;
+            test::artifact_fixture::rejects<std::invalid_argument>(
+                [&] { (void)q4::resolve_rank_load(reader, def_a, multi_rank, Device::cuda(0)); },
+                "multi-rank BF16 accepted by resolve_rank_load");
+            if constexpr (NINFER_SHARED_PHYSICAL_MEMORY == 0) {
+                // resolve_load requires the matching external reader and Host placement.
+                (void)q4::resolve_load(reader, def_a, Device::cuda(0), {},
+                                       q4::ple::Placement::Host, {}, &r_a);
+                test::artifact_fixture::rejects(
+                    [&] {
+                        (void)q4::resolve_load(reader, def_a, Device::cuda(0), {},
+                                               q4::ple::Placement::Host);
+                    },
+                    "resolve_load accepted missing external reader");
+                test::artifact_fixture::rejects(
+                    [&] {
+                        (void)q4::resolve_load(reader, def_a, Device::cuda(0), {},
+                                               q4::ple::Placement::Host, {}, &r_b);
+                    },
+                    "resolve_load accepted mismatched external reader");
+            } else {
+                // Unified-memory targets (e.g. DGX Spark) reject Host placement for BF16.
+                test::artifact_fixture::rejects<std::invalid_argument>(
+                    [&] {
+                        (void)q4::resolve_load(reader, def_a, Device::cuda(0), {},
+                                               q4::ple::Placement::Host, {}, &r_a);
+                    },
+                    "unified-memory target accepted BF16 Host placement");
+                auto auto_opts             = o;
+                auto_opts.ngram_table_path = ext_a;
+                auto_opts.ple_placement    = PlePlacement::Auto;
+                test::artifact_fixture::rejects<std::invalid_argument>(
+                    [&] { (void)q4::Startup(reader, reader, auto_opts, Device::cuda(0)); },
+                    "unified-memory Startup accepted external BF16 table");
+            }
+            test::artifact_fixture::rejects<std::invalid_argument>(
+                [&] {
+                    (void)q4::resolve_load(reader, def_a, Device::cuda(0), {},
+                                           q4::ple::Placement::Disk, {}, &r_a);
+                },
+                "resolve_load accepted Disk placement for BF16");
+            test::artifact_fixture::rejects<std::invalid_argument>(
+                [&] {
+                    (void)q4::resolve_load(reader, def_a, Device::cuda(0), {},
+                                           q4::ple::Placement::Device, {}, &r_a);
+                },
+                "resolve_load accepted Device placement for BF16");
+            // Startup rejects explicit Disk placement when ngram_table_path is set.
+            auto disk_opts             = o;
+            disk_opts.ngram_table_path = ext_a;
+            disk_opts.ple_placement    = PlePlacement::Disk;
+            test::artifact_fixture::rejects<std::invalid_argument>(
+                [&] { (void)q4::Startup(reader, reader, disk_opts, Device::cuda(0)); },
+                "Startup accepted Disk placement with external BF16 table");
             return 0;
         }
         require(!c.is_moe() && !c.ple && !def->weights().text.ple && def->expert_banks().empty(),

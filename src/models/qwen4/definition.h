@@ -43,11 +43,11 @@ private:
     explicit ModelDefinition(std::unique_ptr<Impl>);
     friend std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader&,
                                                                   LoadOptions,
-                                                                  const std::filesystem::path&);
+                                                                  const artifact::Reader*);
 };
 
-[[nodiscard]] std::shared_ptr<const ModelDefinition> read_definition(const artifact::Reader&,
-                                                                     LoadOptions = {},
-                                                                     const std::filesystem::path& = {});
+[[nodiscard]] std::shared_ptr<const ModelDefinition>
+read_definition(const artifact::Reader&, LoadOptions = {},
+                const artifact::Reader* external_ple = nullptr);
 
 } // namespace ninfer::models::qwen4

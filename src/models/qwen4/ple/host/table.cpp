@@ -36,8 +36,19 @@ Table::Table(const artifact::Reader& reader, const LookupParameters& params)
       bytes_(memory_bytes(params)) {
     uniform_shard_rows_               = params.shards.front().geometry.shape[0];
     constexpr std::size_t block_pages = 512;
-    if (row_.bf16() && params.external.get() != &reader)
-        throw artifact::ArtifactError("BF16 PLE requires its own table reader");
+    if (row_.bf16()) {
+        if (!params.external_artifact_id || !reader.directory().components.contains("ngram") ||
+            reader.directory().components.contains("text") ||
+            reader.artifact_id() != *params.external_artifact_id || params.shards.size() != 1)
+            throw artifact::ArtifactError("BF16 PLE requires its matching external table reader");
+        const auto& shard  = params.shards.front();
+        const auto& tensor = reader.directory().tensor(shard.object);
+        const auto& geom   = reader.geometry(shard.object);
+        if (tensor.offset != 0 || geom.format != QType::BF16 ||
+            geom.layout != QuantLayout::Contiguous || geom.shape != shard.geometry.shape ||
+            geom.bytes != shard.geometry.bytes)
+            throw artifact::ArtifactError("BF16 PLE reader geometry differs from parameters");
+    }
     std::unique_ptr<std::byte[]> scratch;
     if (!row_.bf16())
         scratch = std::make_unique_for_overwrite<std::byte[]>(block_pages * kArtifactPage);
