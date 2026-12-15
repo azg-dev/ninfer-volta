@@ -1559,12 +1559,17 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
 
                     const bool u_will_shift = !first_active && (cur_du < 0 || cur_du > 4);
                     u_pred = (first_active || u_will_shift) ? cur_usl : u_cur;
-                    const bool l2p_low =
-                        (u_pred < 0 || (!first_active && u_cur < 0)) &&
-                        ((l2p0 < -110.0f && l2p0 >= -300.0f) ||
-                         (l2p1 < -110.0f && l2p1 >= -300.0f) ||
-                         (l2p2 < -110.0f && l2p2 >= -300.0f) ||
-                         (l2p3 < -110.0f && l2p3 >= -300.0f));
+                    // Vote negative_u across both V-scale groups and low_p across all 8 GQA heads
+                    // separately: each head multiplies into both k_half=0 and k_half=1 V groups.
+                    const bool negative_u =
+                        __any_sync(0xffffffffu, u_pred < 0 || (!first_active && u_cur < 0)) != 0;
+                    const bool low_p =
+                        __any_sync(0xffffffffu,
+                                   (l2p0 < -110.0f && l2p0 >= -300.0f) ||
+                                       (l2p1 < -110.0f && l2p1 >= -300.0f) ||
+                                       (l2p2 < -110.0f && l2p2 >= -300.0f) ||
+                                       (l2p3 < -110.0f && l2p3 >= -300.0f)) != 0;
+                    const bool l2p_low  = negative_u && low_p;
                     const int eff_sp_du = cur_sp + (cur_usl - u_pred);
                     force_full_fp32 =
                         __any_sync(0xffffffffu, cur_usl == kKeepExponent || cur_sp > 14 ||
