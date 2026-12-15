@@ -68,29 +68,29 @@ inline StagingLayout partition_staging(void* base, int rows, int k, int slice_to
 
 __device__ __forceinline__ float dot_bf16_row_fp32(const __nv_bfloat16* x_row,
                                                    const __nv_bfloat16* w_row, int k) {
-    float sum = 0.0f;
+    double sum = 0.0;
 #pragma unroll 1
     for (int i = 0; i < k; i += 8) {
-        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(x_row + i));
-        const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_row + i));
+        const uint4 xv  = __ldg(reinterpret_cast<const uint4*>(x_row + i));
+        const uint4 wv  = __ldg(reinterpret_cast<const uint4*>(w_row + i));
         const float2 a0 = common::bf16x2_bits_to_float2(xv.x);
         const float2 b0 = common::bf16x2_bits_to_float2(wv.x);
-        sum             = fmaf(a0.x, b0.x, sum);
-        sum             = fmaf(a0.y, b0.y, sum);
+        sum             = fma(double(a0.x), double(b0.x), sum);
+        sum             = fma(double(a0.y), double(b0.y), sum);
         const float2 a1 = common::bf16x2_bits_to_float2(xv.y);
         const float2 b1 = common::bf16x2_bits_to_float2(wv.y);
-        sum             = fmaf(a1.x, b1.x, sum);
-        sum             = fmaf(a1.y, b1.y, sum);
+        sum             = fma(double(a1.x), double(b1.x), sum);
+        sum             = fma(double(a1.y), double(b1.y), sum);
         const float2 a2 = common::bf16x2_bits_to_float2(xv.z);
         const float2 b2 = common::bf16x2_bits_to_float2(wv.z);
-        sum             = fmaf(a2.x, b2.x, sum);
-        sum             = fmaf(a2.y, b2.y, sum);
+        sum             = fma(double(a2.x), double(b2.x), sum);
+        sum             = fma(double(a2.y), double(b2.y), sum);
         const float2 a3 = common::bf16x2_bits_to_float2(xv.w);
         const float2 b3 = common::bf16x2_bits_to_float2(wv.w);
-        sum             = fmaf(a3.x, b3.x, sum);
-        sum             = fmaf(a3.y, b3.y, sum);
+        sum             = fma(double(a3.x), double(b3.x), sum);
+        sum             = fma(double(a3.y), double(b3.y), sum);
     }
-    return sum;
+    return float(sum);
 }
 
 __device__ __forceinline__ float unscale_pow2(float v, int s) {
