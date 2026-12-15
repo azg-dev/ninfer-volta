@@ -549,6 +549,11 @@ __device__ __forceinline__ void split_pow2_3(int shift, float& m0, float& m1, fl
     m2           = __uint_as_float(unsigned(s2 + 127) << 23);
 }
 
+__device__ __forceinline__ int fast_ilogb_plus1_f64(double v) {
+    const unsigned long long bits = static_cast<unsigned long long>(__double_as_longlong(v));
+    return int((bits >> 52) & 0x7ffULL) - 1022;
+}
+
 __device__ __forceinline__ double shfl_xor_f64(double v, int lane_mask) {
     const int lo = __shfl_xor_sync(0xffffffffu, __double2loint(v), lane_mask);
     const int hi = __shfl_xor_sync(0xffffffffu, __double2hiint(v), lane_mask);
@@ -969,9 +974,9 @@ __device__ __forceinline__ void store_quad_partial(
     }
 }
 
-// Prepare & Hadamard-rotate all 4 queries into FP16 SMEM.
-// - Fast path: unscaled FP16 whenever all nonzero transformed coeffs fit in [2^-17, 65504] (>= BF16 precision).
-// - Scaled path: common power-of-2 shift when nonzero coeffs span <= 29 exponents (10-bit normal FP16).
+// Prepare & Hadamard-rotate all 4 queries in FP64 (matching the double reference), then stage into FP16 SMEM:
+// - Fast path: unscaled 10-bit normal FP16 whenever all nonzero transformed coeffs lie in [2^-14, 65504].
+// - Scaled path: exact power-of-2 shift when nonzero coeffs span <= 29 exponents (10-bit normal FP16).
 // - Wide path: flag row in q_wide_mask so QK runs exact FP64 Hadamard + dot product (zero mixed-magnitude loss).
 template <int Warps, bool Ragged>
 __device__ void volta_prepare_query(const SparseGqaKernelArguments<GeometryQ16, Ragged>& a,
@@ -990,77 +995,51 @@ __device__ void volta_prepare_query(const SparseGqaKernelArguments<GeometryQ16, 
     for (int row = warp; row < Warps * 8; row += Warps) {
         const int h  = row & 7;
         const auto q = first + (row >> 3);
-        float values[8]{};
-        int pre_shift  = 0;
-        bool raw_wide  = false;
+        double values[8]{};
         if (q < last && ((live_mask >> (row >> 3)) & 1u) && h < a.ratio) {
-            float raw_max    = 0.0f;
-            float raw_min_nz = CUDART_INF_F;
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
-                values[i]      = __bfloat162float(
-                    a.query[(q * a.query_heads + head * a.ratio + h) * 256 + lane + 32 * i]);
-                const float av = fabsf(values[i]);
-                raw_max        = fmaxf(raw_max, av);
-                if (av > 0.0f) raw_min_nz = fminf(raw_min_nz, av);
+                values[i] = double(__bfloat162float(
+                    a.query[(q * a.query_heads + head * a.ratio + h) * 256 + lane + 32 * i]));
             }
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) {
-                raw_max    = fmaxf(raw_max, __shfl_xor_sync(0xffffffffu, raw_max, off));
-                raw_min_nz = fminf(raw_min_nz, __shfl_xor_sync(0xffffffffu, raw_min_nz, off));
-            }
-            if (isfinite(raw_max)) {
-                if (raw_max > 0x1p116f) {
-                    pre_shift = -10;
-                    if (raw_min_nz < 0x1p-105f) raw_wide = true;
-                } else if (raw_max > 0.0f && raw_max < 0x1p-118f) {
-                    pre_shift = 16;
-                }
-                if (pre_shift != 0) {
-                    const float ps = __uint_as_float(unsigned(pre_shift + 127) << 23);
-#pragma unroll
-                    for (int i = 0; i < 8; ++i) values[i] *= ps;
-                }
-            }
-            kv::normalized_hadamard_d256_inplace(values, lane);
+            normalized_hadamard_d256_f64_inplace(values, lane);
         }
-        float q_max    = 0.0f;
-        float q_min_nz = CUDART_INF_F;
+        double q_max    = 0.0;
+        double q_min_nz = CUDART_INF;
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
-            const float av = fabsf(values[i]);
-            q_max          = fmaxf(q_max, av);
-            if (av > 0.0f) q_min_nz = fminf(q_min_nz, av);
+            const double av = fabs(values[i]);
+            q_max           = fmax(q_max, av);
+            if (av > 0.0) q_min_nz = fmin(q_min_nz, av);
         }
 #pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
-            q_max    = fmaxf(q_max, __shfl_xor_sync(0xffffffffu, q_max, off));
-            q_min_nz = fminf(q_min_nz, __shfl_xor_sync(0xffffffffu, q_min_nz, off));
+            q_max    = fmax(q_max, shfl_xor_f64(q_max, off));
+            q_min_nz = fmin(q_min_nz, shfl_xor_f64(q_min_nz, off));
         }
         int post_shift = 0;
-        bool row_wide  = raw_wide;
-        if (!row_wide && isfinite(q_max) && q_max > 0.0f) {
-            if (!(q_max <= 65504.0f && q_min_nz >= 0x1p-17f)) {
-                const int e_max = fast_ilogb_plus1(q_max);
-                const int e_min = fast_ilogb_plus1(q_min_nz) - 1;
+        bool row_wide  = false;
+        if (isfinite(q_max) && q_max > 0.0) {
+            if (!(q_max <= 65504.0 && q_min_nz >= 0x1p-14)) {
+                const int e_max = fast_ilogb_plus1_f64(q_max);
+                const int e_min = fast_ilogb_plus1_f64(q_min_nz) - 1;
                 if (e_max - e_min <= 29) {
-                    post_shift     = max(-126, min(126, 15 - e_max));
-                    const float sc = __uint_as_float(unsigned(post_shift + 127) << 23);
+                    post_shift = 15 - e_max;
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) values[i] *= sc;
+                    for (int i = 0; i < 8; ++i) values[i] = ldexp_pow2_f64(values[i], post_shift);
                 } else {
                     row_wide = true;
                 }
             }
         }
-        const int inv_exp = -(pre_shift + post_shift);
+        const int inv_exp = -post_shift;
         if (lane == 0) q_inv_exp[row] = static_cast<std::int16_t>(inv_exp);
         if (inv_exp != 0 || row_wide) local_scaled = 1u;
         if (row_wide) local_wide |= (1u << row);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
             target[row * 256 + common::swizzle_xor_64(row, lane + 32 * i)] =
-                __half_as_ushort(__float2half_rn(values[i]));
+                __half_as_ushort(__float2half_rn(float(values[i])));
     }
     if (lane == 0) {
         if (local_scaled != 0u) atomicOr(&q_scaled, 1u);
@@ -1578,14 +1557,14 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         __any_sync(0xffffffffu, !(bl == 0.0f) || log2_al_a != 0.0f ||
                                                     log2_al_b != 0.0f || my_rescued) != 0;
 
+                    const bool u_will_shift = !first_active && (cur_du < 0 || cur_du > 4);
+                    u_pred = (first_active || u_will_shift) ? cur_usl : u_cur;
                     const bool l2p_low =
-                        (!first_active && u_cur < 0) &&
+                        (u_pred < 0 || (!first_active && u_cur < 0)) &&
                         ((l2p0 < -110.0f && l2p0 >= -300.0f) ||
                          (l2p1 < -110.0f && l2p1 >= -300.0f) ||
                          (l2p2 < -110.0f && l2p2 >= -300.0f) ||
                          (l2p3 < -110.0f && l2p3 >= -300.0f));
-                    const bool u_will_shift = !first_active && (cur_du < 0 || cur_du > 4);
-                    u_pred = (first_active || u_will_shift) ? cur_usl : u_cur;
                     const int eff_sp_du = cur_sp + (cur_usl - u_pred);
                     force_full_fp32 =
                         __any_sync(0xffffffffu, cur_usl == kKeepExponent || cur_sp > 14 ||
@@ -1723,13 +1702,14 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         }
                     }
                 } else {
-                    const int tile_spread = int(s.vs_spread[t & 1][k_half]);
-                    const bool tile_wide  = (tile_spread > 14);
-                    int my_max            = -1;
-                    int eff_max           = -10000;
-                    int eff_min           = 10000;
+                    const int tile_spread   = int(s.vs_spread[t & 1][k_half]);
+                    const bool tile_wide    = (tile_spread > 14);
+                    const bool ran_eff_scan = force_full_fp32 || tile_wide;
+                    int my_max              = -1;
+                    int eff_max             = -10000;
+                    int eff_min             = 10000;
                     int u_tile;
-                    if (__builtin_expect(!force_full_fp32 && !tile_wide, true)) {
+                    if (__builtin_expect(!ran_eff_scan, true)) {
                         const int u_slot = cur_usl_saved;
                         if (u_slot == kKeepExponent) {
                             u_tile = u_cur;
@@ -1992,8 +1972,8 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         force_full_fp32 = true;
                     }
                     if (tile_wide ||
-                        (force_full_fp32 ? (eff_max > -9000 && eff_max + u_next > 40)
-                                         : (my_max >= 0 && my_max - 118 + u_next > 40))) {
+                        (ran_eff_scan ? (eff_max > -9000 && eff_max + u_next > 40)
+                                      : (my_max >= 0 && my_max - 118 + u_next > 40))) {
                         o_huge = true;
                     }
                     o_huge = __any_sync(0xffffffffu, o_huge) != 0;
