@@ -143,7 +143,7 @@ __device__ __forceinline__ void volta_weight_factor8(Operands p, int row, float4
 // Vectorized 8-row x 2-token FP32-output finisher for all aligned V100 projections,
 // residual additions, and paired SwiGLU outputs (zero FP16 output quantization loss).
 template <bool Paired, class Operands, class Output, class Epilogue>
-__global__ __launch_bounds__(256, 2) void volta_finish_gemm_vec8(
+__global__ __launch_bounds__(256, Paired ? 2 : 4) void volta_finish_gemm_vec8(
     Operands p, VoltaPreparedActivation prepared, const float* __restrict__ values, Output output,
     Epilogue epilogue) {
     const int rows       = Paired ? p.rows / 2 : p.rows;
@@ -399,9 +399,18 @@ inline bool volta_cublas_gemm_tn_impl(const half* a, const half* b, void* c, cud
     if (!volta_ensure_cublas_locked(slot, stream)) return false;
 
     const float zero  = 0.0f;
+    const cublasGemmAlgo_t algo =
+        (c_type == CUDA_R_32F && m == 12288 && n == 2048 && k == 2048)
+            ? CUBLAS_GEMM_ALGO13_TENSOR_OP
+            : CUBLAS_GEMM_DEFAULT_TENSOR_OP;
     cublasStatus_t st = cublasGemmEx(slot.handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, a,
                                      CUDA_R_16F, k, b, CUDA_R_16F, k, &zero, c, c_type, m,
-                                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+                                     CUBLAS_COMPUTE_32F, algo);
+    if (st != CUBLAS_STATUS_SUCCESS && algo != CUBLAS_GEMM_DEFAULT_TENSOR_OP) {
+        st = cublasGemmEx(slot.handle, CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, a, CUDA_R_16F, k,
+                          b, CUDA_R_16F, k, &zero, c, c_type, m, CUBLAS_COMPUTE_32F,
+                          CUBLAS_GEMM_DEFAULT_TENSOR_OP);
+    }
     if (st != CUBLAS_STATUS_SUCCESS)
         throw std::runtime_error("Volta cuBLAS GEMM failed: status " +
                                  std::to_string(static_cast<int>(st)));
@@ -418,7 +427,7 @@ template <bool Paired, class Operands, class Output, class Epilogue>
 void launch_volta_prepared_gemm_predecoded(Operands p, Output output, Epilogue epilogue,
                                            VoltaPreparedActivation prepared, const half* weight,
                                            float* values, cudaStream_t stream) {
-    volta_prepare_activation<1><<<p.tokens, 128, 0, stream>>>(p.x, p.k, p.tokens, prepared);
+    launch_volta_prepare_activation(p.x, p.k, p.tokens, prepared, stream);
     if (!run_volta_cublas_f32(weight, prepared.values, values, p.rows, p.tokens, p.k, stream)) {
         const auto run_cutlass = [&]<int TileN>() {
             using Kernel = VoltaGemm<TileN>;

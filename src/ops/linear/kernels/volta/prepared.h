@@ -20,12 +20,14 @@ inline constexpr int kVoltaTokenCapacity = 2048;
 
 inline constexpr int volta_row_capacity(int rows) { return rows > 34816 ? 8192 : rows; }
 
+inline constexpr int volta_token_capacity(int rows) { return rows <= 4096 ? 4096 : 2048; }
+
 inline constexpr std::size_t kVoltaActivationTileBytes = 528;
 
 template <class Allocator>
 VoltaLinearScratch allocate_volta_linear(Allocator& arena, int n, int k, int tokens) {
-    tokens = std::min(tokens, kVoltaTokenCapacity);
     n      = volta_row_capacity(n);
+    tokens = std::min(tokens, volta_token_capacity(n));
     VoltaLinearScratch out;
     out.activations = arena.alloc_bytes(std::size_t(k) * tokens * 2, 256).data;
     out.metadata    = arena.alloc_bytes(std::size_t(tokens) * kVoltaActivationTileBytes, 256).data;

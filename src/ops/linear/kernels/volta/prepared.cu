@@ -104,7 +104,7 @@ void dispatch_prepared_small(Operands p, Output output, Epilogue epilogue,
             }
         }
     }
-    volta_prepare_activation<1><<<p.tokens, 128, 0, stream>>>(p.x, p.k, p.tokens, prepared);
+    launch_volta_prepare_activation(p.x, p.k, p.tokens, prepared, stream);
     if constexpr (std::is_same_v<Operands, VoltaPackedFp8>) {
         if constexpr (Tiles == 1) {
             if (p.k == 6144)
@@ -186,6 +186,7 @@ void project_outputs(const Tensor& x, const Weight& w, std::span<const Tensor> o
         output.rows[i] = outputs[i].ne[0];
     }
     const int row_capacity = x.ne[1] >= 128 ? volta_row_capacity(w.n) : w.n;
+    const int token_cap    = volta_token_capacity(volta_row_capacity(w.n));
     for (int first = 0; first < w.n; first += row_capacity) {
         Weight weight     = w;
         weight.n          = std::min(w.n - first, row_capacity);
@@ -197,8 +198,8 @@ void project_outputs(const Tensor& x, const Weight& w, std::span<const Tensor> o
         }
         if (x.ne[1] >= 128)
             decode_weight_once(x, weight, static_cast<half*>(scratch.weights), stream);
-        for (int begin = 0; begin < x.ne[1]; begin += kVoltaTokenCapacity) {
-            const Tensor tile = x.slice(1, begin, std::min(x.ne[1] - begin, kVoltaTokenCapacity));
+        for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
+            const Tensor tile = x.slice(1, begin, std::min(x.ne[1] - begin, token_cap));
             output.offset     = begin;
             launch<false>(tile, weight, output, LinearIdentityEpilogue{}, scratch, stream);
         }
@@ -228,8 +229,9 @@ void volta_linear_projection(const Tensor& x, const Weight& w, std::span<const T
 void volta_linear_add(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                       cudaStream_t stream) {
     if (x.ne[1] >= 128) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
-    for (int begin = 0; begin < x.ne[1]; begin += kVoltaTokenCapacity) {
-        const int count   = std::min(x.ne[1] - begin, kVoltaTokenCapacity);
+    const int token_cap = volta_token_capacity(volta_row_capacity(w.n));
+    for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
+        const int count   = std::min(x.ne[1] - begin, token_cap);
         const Tensor tile = x.slice(1, begin, count);
         auto* data        = static_cast<__nv_bfloat16*>(out.data) + std::int64_t(begin) * w.n;
         launch<false>(tile, w, LinearBf16Output{data, w.n}, LinearResidualAddEpilogue{{data, w.n}},
@@ -249,8 +251,9 @@ bool volta_cublas_gemm_tn(const half* a, const half* b, void* c, cudaDataType_t 
 void volta_linear_swiglu(const Tensor& x, const Weight& w, Tensor& out, VoltaLinearScratch scratch,
                          cudaStream_t stream) {
     if (x.ne[1] >= 128) decode_weight_once(x, w, static_cast<half*>(scratch.weights), stream);
-    for (int begin = 0; begin < x.ne[1]; begin += kVoltaTokenCapacity) {
-        const int count   = std::min(x.ne[1] - begin, kVoltaTokenCapacity);
+    const int token_cap = volta_token_capacity(volta_row_capacity(w.n));
+    for (int begin = 0; begin < x.ne[1]; begin += token_cap) {
+        const int count   = std::min(x.ne[1] - begin, token_cap);
         const Tensor tile = x.slice(1, begin, count);
         auto* data        = static_cast<__nv_bfloat16*>(out.data) + std::int64_t(begin) * (w.n / 2);
         launch<true>(tile, w, LinearBf16Output{data, w.n / 2}, SwiGluPairEpilogue{}, scratch,
