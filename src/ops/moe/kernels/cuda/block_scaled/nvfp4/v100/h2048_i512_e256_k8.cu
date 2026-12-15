@@ -34,6 +34,13 @@ using v100::fp8_pair_to_half2;
 using v100::inverse_pow2;
 using v100::nvfp4_word_to_half2x4;
 
+__device__ __forceinline__ float v100_silu(float x) {
+    if (__builtin_expect(x > -88.0f && x < 88.0f, true)) {
+        return __fdividef(x, 1.0f + __expf(-x));
+    }
+    return common::silu(x);
+}
+
 __device__ __forceinline__ bool is_normal_f32(float x) {
     const unsigned exp = __float_as_uint(x) & 0x7f800000u;
     return exp != 0u && exp != 0x7f800000u;
@@ -868,14 +875,14 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
                 float f;
                 float4 o0, o1;
                 if (__builtin_expect(try_hoist_div_scale(inv, div, f), true)) {
-                    o0 = make_float4(common::silu(g0.x * f) * (u0.x * f),
-                                     common::silu(g0.y * f) * (u0.y * f),
-                                     common::silu(g0.z * f) * (u0.z * f),
-                                     common::silu(g0.w * f) * (u0.w * f));
-                    o1 = make_float4(common::silu(g1.x * f) * (u1.x * f),
-                                     common::silu(g1.y * f) * (u1.y * f),
-                                     common::silu(g1.z * f) * (u1.z * f),
-                                     common::silu(g1.w * f) * (u1.w * f));
+                    o0 = make_float4(v100_silu(g0.x * f) * (u0.x * f),
+                                     v100_silu(g0.y * f) * (u0.y * f),
+                                     v100_silu(g0.z * f) * (u0.z * f),
+                                     v100_silu(g0.w * f) * (u0.w * f));
+                    o1 = make_float4(v100_silu(g1.x * f) * (u1.x * f),
+                                     v100_silu(g1.y * f) * (u1.y * f),
+                                     v100_silu(g1.z * f) * (u1.z * f),
+                                     v100_silu(g1.w * f) * (u1.w * f));
                 } else {
                     o0 = make_float4(
                         common::silu(scale_by_divisor(g0.x, inv, div)) * scale_by_divisor(u0.x, inv, div),
@@ -1189,7 +1196,7 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
     }
     __syncthreads(); // #0: metadata ready
 
-    // Role-split consumer/producer setup with unconditional CTA barriers (CUDA §10.6 compliant).
+    // Role-split consumer/producer setup with hoisted invariants & CTA-uniform __syncthreads() (§10.6).
     const int wm  = warp & 1;
     const int wn  = (warp >> 1) & 1;
     const int qp  = (lane >> 2) & 3;
@@ -1199,17 +1206,47 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
     const int qn  = qp >> 1;
     const int nin = (warp < 4) ? min(4, max(0, (count - wn * 64 + 15) >> 4)) : 0;
 
+    // Hoisted consumer SMEM bases (warps 0..3).
+    const uint4* const a0 =
+        (warp < 4) ? (smem.ring.As + v100_moe_w_row(wm * 64 + qm * 8 + pos)) : nullptr;
+    const uint4* const b0 =
+        (warp < 4) ? (smem.ring.Bs + v100_moe_w_row(wn * 64 + qn * 8 + pos)) : nullptr;
+
+    // Hoisted producer pointers & SMEM bases (warps 4..7; disjoint live range from consumer acc).
+    const int ts     = tid - 128;
+    const int w_row0 = ts >> 1;
+    const int w_row1 = w_row0 + 64;
+    const int w_half = ts & 1;
+    const int gw0    = GateUp ? (row_tile * 64 + w_row0) : (row_tile * kBM + w_row0);
+    const int gw1    = GateUp ? (row_tile * 64 + w_row0 + I) : (row_tile * kBM + w_row1);
+    const auto* const w_code_row0 =
+        (warp >= 4) ? (weight.codes + std::int64_t(gw0) * (kK / 2)) : nullptr;
+    const auto* const w_code_row1 =
+        (warp >= 4) ? (weight.codes + std::int64_t(gw1) * (kK / 2)) : nullptr;
+    uint4* const a_dst0 = (warp >= 4) ? (smem.ring.As + v100_moe_w_row(w_row0)) : nullptr;
+    uint4* const a_dst1 = (warp >= 4) ? (a_dst0 + 64) : nullptr;
+    const int x_t0      = ts >> 3;
+    const int x_k8      = ts & 7;
+    const int x_sub     = x_k8 >> 2;
+    const int x_lc      = x_k8 & 3;
+    uint4* const b_dst_base =
+        (warp >= 4) ? (smem.ring.Bs + x_lc * kBLd + v100_moe_w_row(x_t0)) : nullptr;
+    const uint4* x_ptrs[8];
+    if (warp >= 4) {
+        const auto* act_u4 = reinterpret_cast<const uint4*>(act_fp16);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const int col = x_t0 + 16 * j;
+            if (col < count && !(smem.s_fb[col] & 1u)) {
+                const int idx = GateUp ? smem.s_tokens[col] : smem.s_packed[col];
+                x_ptrs[j]     = act_u4 + std::int64_t(idx) * a_stride + x_k8;
+            } else {
+                x_ptrs[j] = nullptr;
+            }
+        }
+    }
+
     auto stage_pair = [&](int s0, int p_base) {
-        const int ts     = tid - 128; // 0..127
-        const int w_row0 = ts >> 1;   // 0..63
-        const int w_row1 = w_row0 + 64;
-        const int w_half = ts & 1;    // 0: step s0 (bytes 0..15), 1: step s0+1 (bytes 16..31)
-
-        const int gw0           = GateUp ? (row_tile * 64 + w_row0) : (row_tile * kBM + w_row0);
-        const int gw1           = GateUp ? (row_tile * 64 + w_row0 + I) : (row_tile * kBM + w_row1);
-        const auto* w_code_row0 = weight.codes + std::int64_t(gw0) * (kK / 2);
-        const auto* w_code_row1 = weight.codes + std::int64_t(gw1) * (kK / 2);
-
         const int g0            = s0 * 2 + w_half * 2;
         const uint4 rw0         = __ldg(reinterpret_cast<const uint4*>(w_code_row0 + g0 * 8));
         const std::uint16_t rs0 = __ldg(reinterpret_cast<const std::uint16_t*>(
@@ -1218,32 +1255,17 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
         const std::uint16_t rs1 = __ldg(reinterpret_cast<const std::uint16_t*>(
             weight.scales + common::nvfp4_scale_byte_offset(gw1, g0, kK)));
 
-        const int x_t0     = ts >> 3;   // 0..15
-        const int x_k8     = ts & 7;    // 0..7 -> 128B full cache line per token
-        const int x_sub    = x_k8 >> 2; // 0: step s0, 1: step s0+1
-        const int x_lc     = x_k8 & 3;  // 0..3 (8-K slice)
-        const auto* act_u4 = reinterpret_cast<const uint4*>(act_fp16);
-        const int x_step   = s0 * 4 + x_k8;
-
+        const int x_off = s0 * 4;
         uint4 xb[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            const int col   = x_t0 + 16 * j;
-            const bool live = (col < count) && !(smem.s_fb[col] & 1u);
-            if (live) {
-                const int idx = GateUp ? smem.s_tokens[col] : smem.s_packed[col];
-                xb[j]         = __ldg(act_u4 + std::int64_t(idx) * a_stride + x_step);
-            } else {
-                xb[j] = make_uint4(0u, 0u, 0u, 0u);
-            }
+            xb[j] = x_ptrs[j] ? __ldg(x_ptrs[j] + x_off) : make_uint4(0u, 0u, 0u, 0u);
         }
 
-        uint4* a_dst0 = smem.ring.As + v100_moe_w_row(w_row0);
-        uint4* a_dst1 = a_dst0 + 64;
         decode_nvfp4_k32_to_ring(a_dst0 + (p_base + w_half) * kABuf, kALd, rw0, rs0);
         decode_nvfp4_k32_to_ring(a_dst1 + (p_base + w_half) * kABuf, kALd, rw1, rs1);
 
-        uint4* b_dst = smem.ring.Bs + x_lc * kBLd + v100_moe_w_row(x_t0) + (p_base + x_sub) * kBBuf;
+        uint4* b_dst = b_dst_base + (p_base + x_sub) * kBBuf;
 #pragma unroll
         for (int j = 0; j < 8; ++j) b_dst[16 * j] = xb[j];
     };
@@ -1263,13 +1285,12 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
     }
     __syncthreads(); // #1: buffers 0 & 1 ready (unconditional CTA barrier)
 
+    // CTA-uniform branch: when count >= 113, all 4 consumer warps have nin == 4.
+    if (count >= 113) {
 #pragma unroll 1
-    for (int pair = 0; pair < kPairs; ++pair) {
-        if (warp < 4) {
-            const uint4* a0  = smem.ring.As + v100_moe_w_row(wm * 64 + qm * 8 + pos);
-            const uint4* b0  = smem.ring.Bs + v100_moe_w_row(wn * 64 + qn * 8 + pos);
-            const int c_base = (pair & 1) * 2;
-            if (nin == 4) {
+        for (int pair = 0; pair < kPairs; ++pair) {
+            if (warp < 4) {
+                const int c_base  = (pair & 1) * 2;
                 const uint4* a_p0 = a0 + c_base * kABuf;
                 const uint4* b_p0 = b0 + c_base * kBBuf;
                 const uint4* a_p1 = a_p0 + kABuf;
@@ -1311,46 +1332,99 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
                         }
                     }
                 }
-            } else if (nin > 0) {
+            } else if (pair + 1 < kPairs) {
+                stage_pair((pair + 1) * 2, ((pair & 1) ^ 1) * 2);
+            }
+            __syncthreads(); // #2: single unconditional CTA barrier per K-pair
+        }
+    } else {
+#pragma unroll 1
+        for (int pair = 0; pair < kPairs; ++pair) {
+            if (warp < 4) {
+                const int c_base = (pair & 1) * 2;
+                if (nin == 4) {
+                    const uint4* a_p0 = a0 + c_base * kABuf;
+                    const uint4* b_p0 = b0 + c_base * kBBuf;
+                    const uint4* a_p1 = a_p0 + kABuf;
+                    const uint4* b_p1 = b_p0 + kBBuf;
+                    uint4 fa[2][4], fb[2][4];
 #pragma unroll
-                for (int sub = 0; sub < 2; ++sub) {
-                    const uint4* a = a0 + (c_base + sub) * kABuf;
-                    const uint4* b = b0 + (c_base + sub) * kBBuf;
+                    for (int i = 0; i < 4; ++i) {
+                        fa[0][i] = a_p0[i * 16];
+                        fb[0][i] = b_p0[i * 16];
+                    }
 #pragma unroll
-                    for (int c = 0; c < 4; ++c) {
-                        uint4 fa[4], fb[4];
+                    for (int ks = 0; ks < 8; ++ks) {
+                        const int cur = ks & 1;
+                        const int nxt = cur ^ 1;
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
-                            fa[i] = a[c * kALd + i * 16];
-                            fb[i] = b[c * kBLd + i * 16];
+                        for (int in = 0; in < 4; ++in) {
+#pragma unroll
+                            for (int im = 0; im < 4; ++im) {
+                                volta_qpn_mma(acc[im][in], fa[cur][im].x, fa[cur][im].y,
+                                              fb[cur][in].x, fb[cur][in].y);
+                            }
                         }
+                        if (ks + 1 < 8) {
+                            const int nks     = ks + 1;
+                            const uint4* a_ns = (nks < 4 ? a_p0 : a_p1) + (nks & 3) * kALd;
+                            const uint4* b_ns = (nks < 4 ? b_p0 : b_p1) + (nks & 3) * kBLd;
 #pragma unroll
-                        for (int in = 0; in < 3; ++in) {
-                            if (in < nin) {
-#pragma unroll
-                                for (int im = 0; im < 4; ++im) {
-                                    volta_qpn_mma(acc[im][in], fa[im].x, fa[im].y, fb[in].x,
-                                                  fb[in].y);
-                                }
+                            for (int i = 0; i < 4; ++i) {
+                                fa[nxt][i] = a_ns[i * 16];
+                                fb[nxt][i] = b_ns[i * 16];
                             }
                         }
 #pragma unroll
-                        for (int in = 0; in < 3; ++in) {
-                            if (in < nin) {
+                        for (int in = 0; in < 4; ++in) {
 #pragma unroll
-                                for (int im = 0; im < 4; ++im) {
-                                    volta_qpn_mma(acc[im][in], fa[im].z, fa[im].w, fb[in].z,
-                                                  fb[in].w);
+                            for (int im = 0; im < 4; ++im) {
+                                volta_qpn_mma(acc[im][in], fa[cur][im].z, fa[cur][im].w,
+                                              fb[cur][in].z, fb[cur][in].w);
+                            }
+                        }
+                    }
+                } else if (nin > 0) {
+#pragma unroll
+                    for (int sub = 0; sub < 2; ++sub) {
+                        const uint4* a = a0 + (c_base + sub) * kABuf;
+                        const uint4* b = b0 + (c_base + sub) * kBBuf;
+#pragma unroll
+                        for (int c = 0; c < 4; ++c) {
+                            uint4 fa[4], fb[4];
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                fa[i] = a[c * kALd + i * 16];
+                                fb[i] = b[c * kBLd + i * 16];
+                            }
+#pragma unroll
+                            for (int in = 0; in < 3; ++in) {
+                                if (in < nin) {
+#pragma unroll
+                                    for (int im = 0; im < 4; ++im) {
+                                        volta_qpn_mma(acc[im][in], fa[im].x, fa[im].y, fb[in].x,
+                                                      fb[in].y);
+                                    }
+                                }
+                            }
+#pragma unroll
+                            for (int in = 0; in < 3; ++in) {
+                                if (in < nin) {
+#pragma unroll
+                                    for (int im = 0; im < 4; ++im) {
+                                        volta_qpn_mma(acc[im][in], fa[im].z, fa[im].w, fb[in].z,
+                                                      fb[in].w);
+                                    }
                                 }
                             }
                         }
                     }
                 }
+            } else if (pair + 1 < kPairs) {
+                stage_pair((pair + 1) * 2, ((pair & 1) ^ 1) * 2);
             }
-        } else if (pair + 1 < kPairs) {
-            stage_pair((pair + 1) * 2, ((pair & 1) ^ 1) * 2);
+            __syncthreads(); // #2: single unconditional CTA barrier per K-pair
         }
-        __syncthreads(); // #2: single unconditional CTA barrier per K-pair
     }
 
     if (warp < 4) {
@@ -1414,14 +1488,14 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
                 float f;
                 float4 o0, o1;
                 if (__builtin_expect(try_hoist_div_scale(inv, div, f), true)) {
-                    o0 = make_float4(common::silu(g0.x * f) * (u0.x * f),
-                                     common::silu(g0.y * f) * (u0.y * f),
-                                     common::silu(g0.z * f) * (u0.z * f),
-                                     common::silu(g0.w * f) * (u0.w * f));
-                    o1 = make_float4(common::silu(g1.x * f) * (u1.x * f),
-                                     common::silu(g1.y * f) * (u1.y * f),
-                                     common::silu(g1.z * f) * (u1.z * f),
-                                     common::silu(g1.w * f) * (u1.w * f));
+                    o0 = make_float4(v100_silu(g0.x * f) * (u0.x * f),
+                                     v100_silu(g0.y * f) * (u0.y * f),
+                                     v100_silu(g0.z * f) * (u0.z * f),
+                                     v100_silu(g0.w * f) * (u0.w * f));
+                    o1 = make_float4(v100_silu(g1.x * f) * (u1.x * f),
+                                     v100_silu(g1.y * f) * (u1.y * f),
+                                     v100_silu(g1.z * f) * (u1.z * f),
+                                     v100_silu(g1.w * f) * (u1.w * f));
                 } else {
                     o0 = make_float4(
                         common::silu(scale_by_divisor(g0.x, inv, div)) * scale_by_divisor(u0.x, inv, div),
@@ -1642,7 +1716,7 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
                 up_val   = scale_by_divisor(smem.out_s[col * kBM + row_in + 64], s_inv_scale[col],
                                             weight.divisor);
             }
-            product_fp32[std::int64_t(s_packed[col]) * I + out_r] = common::silu(gate_val) * up_val;
+            product_fp32[std::int64_t(s_packed[col]) * I + out_r] = v100_silu(gate_val) * up_val;
         }
         __syncthreads();
     }
@@ -2354,15 +2428,40 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
     }
 }
 
-template <class Kernel>
-void ensure_dynamic_smem(Kernel kernel, int bytes) {
-    cudaFuncAttributes attr{};
-    const cudaError_t qerr = cudaFuncGetAttributes(&attr, kernel);
-    if (qerr != cudaSuccess || attr.maxDynamicSharedSizeBytes < bytes) {
-        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-        (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+void ensure_rs128_dynamic_smem(int bytes) {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        CUDA_CHECK(cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout,
                                    cudaSharedmemCarveoutMaxShared);
+        CUDA_CHECK(cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
+                                   cudaFuncAttributePreferredSharedMemoryCarveout,
+                                   cudaSharedmemCarveoutMaxShared);
+        return;
     }
+    static std::mutex mu;
+    static std::uint64_t configured_mask = 0u;
+    const std::uint64_t bit              = std::uint64_t(1) << dev;
+    {
+        std::lock_guard<std::mutex> lock(mu);
+        if (configured_mask & bit) return;
+    }
+    CUDA_CHECK(cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+    CUDA_CHECK(cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
+                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
+                               cudaFuncAttributePreferredSharedMemoryCarveout,
+                               cudaSharedmemCarveoutMaxShared);
+    std::lock_guard<std::mutex> lock(mu);
+    configured_mask |= bit;
 }
 
 void ensure_static_smem_carveout() {
@@ -2570,7 +2669,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
             constexpr int rs_bytes = int(sizeof(MoERs128Storage));
             const int big_blocks   = (assignments / 65) * (I / 64);
             if (big_blocks > 0) {
-                ensure_dynamic_smem(grouped_prefill_rs128_v100<true>, rs_bytes);
+                ensure_rs128_dynamic_smem(rs_bytes);
                 grouped_prefill_rs128_v100<true><<<big_blocks, 256, rs_bytes, stream>>>(
                     input, nullptr, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g,
                     nullptr, s.product_fp32, nullptr);
@@ -2608,7 +2707,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
         constexpr int rs_bytes = int(sizeof(MoERs128Storage));
         const int big_blocks   = (assignments / 65) * (H / 128);
         if (big_blocks > 0) {
-            ensure_dynamic_smem(grouped_prefill_rs128_v100<false>, rs_bytes);
+            ensure_rs128_dynamic_smem(rs_bytes);
             grouped_prefill_rs128_v100<false><<<big_blocks, 256, rs_bytes, stream>>>(
                 nullptr, s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback,
                 experts.bank.down, g, coefficients, nullptr, s.experts.routed_sum);

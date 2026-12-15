@@ -603,8 +603,10 @@ __device__ __forceinline__ void normalized_hadamard_d256_f64_inplace(double (&va
 __device__ __forceinline__ __half encode_vs_h16(std::uint8_t code, bool ok, int u_tile) {
     if (!ok) return __ushort_as_half(0u);
     if (code == 255u) return __float2half_rn(CUDART_NAN_F);
-    // Shifted down by 15 so s.sp16 can store (p * 2^15) in normal FP16 for p down to 2^-29.
+    // Applied to V (not P) so V_fp8*2^-8 * 2^(code - 134 + u_tile) stays in [2^-16, 57344]
+    // (exact for all 3-bit FP8 codes across spread+du <= 14) while P keeps full 10-bit [2^-29, 1].
     const int e = int(code) - 134 + u_tile;
+    if (e > 15) return __ushort_as_half(0x7c00u);
     if (e < -24) return __ushort_as_half(0u);
     if (e >= -14) return __ushort_as_half(static_cast<unsigned short>((e + 15) << 10));
     return __ushort_as_half(static_cast<unsigned short>(1u << (e + 24)));
@@ -843,7 +845,8 @@ struct VoltaQuadStorage {
     alignas(16) std::uint8_t vs_spread[2][2];          //      4 B (max_vs - min_vs, or 255 on NaN)
     alignas(16) unsigned ks_high;                      //      4 B (1 if any K scale code >= 220)
     alignas(16) std::int16_t q_inv_exp[Warps * 8];     //     64 B (per-head Q power-of-2 inverse shift)
-    alignas(16) unsigned q_scaled;                     //      4 B (1 if any Q head needed scaling or FP64 QK)
+    alignas(16) float q_unscale[Warps * 8];            //    128 B (per-head exact 2^q_inv_exp for FP32 fast QK)
+    alignas(16) unsigned q_fp64;                       //      4 B (1 if any Q head needs FP64 QK combine/dot)
     alignas(16) unsigned q_wide_mask;                  //      4 B (bit row = 1 if row needs FP64 Hadamard+QK)
     alignas(16) std::int64_t addr_k[N / 4];            //     32 B
     alignas(16) std::int64_t addr_v[N / 4];            //     32 B
@@ -982,16 +985,16 @@ template <int Warps, bool Ragged>
 __device__ void volta_prepare_query(const SparseGqaKernelArguments<GeometryQ16, Ragged>& a,
                                     std::int64_t first, std::int64_t last, int head,
                                     std::uint16_t* target, std::int16_t* q_inv_exp,
-                                    unsigned& q_scaled, unsigned& q_wide_mask,
+                                    float* q_unscale, unsigned& q_fp64, unsigned& q_wide_mask,
                                     unsigned live_mask) {
     const int tid = int(threadIdx.x), lane = tid & 31, warp = tid >> 5;
     if (tid == 0) {
-        q_scaled    = 0u;
+        q_fp64      = 0u;
         q_wide_mask = 0u;
     }
     __syncthreads();
-    unsigned local_scaled = 0u;
-    unsigned local_wide   = 0u;
+    unsigned local_fp64 = 0u;
+    unsigned local_wide = 0u;
     for (int row = warp; row < Warps * 8; row += Warps) {
         const int h  = row & 7;
         const auto q = first + (row >> 3);
@@ -1032,9 +1035,13 @@ __device__ void volta_prepare_query(const SparseGqaKernelArguments<GeometryQ16, 
                 }
             }
         }
-        const int inv_exp = -post_shift;
-        if (lane == 0) q_inv_exp[row] = static_cast<std::int16_t>(inv_exp);
-        if (inv_exp != 0 || row_wide) local_scaled = 1u;
+        const int inv_exp     = -post_shift;
+        const bool need_fp64  = row_wide || (inv_exp < -30) || (inv_exp > 25);
+        if (lane == 0) {
+            q_inv_exp[row] = static_cast<std::int16_t>(inv_exp);
+            q_unscale[row] = need_fp64 ? 1.0f : __uint_as_float(unsigned(inv_exp + 127) << 23);
+        }
+        if (need_fp64) local_fp64 = 1u;
         if (row_wide) local_wide |= (1u << row);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
@@ -1042,7 +1049,7 @@ __device__ void volta_prepare_query(const SparseGqaKernelArguments<GeometryQ16, 
                 __half_as_ushort(__float2half_rn(float(values[i])));
     }
     if (lane == 0) {
-        if (local_scaled != 0u) atomicOr(&q_scaled, 1u);
+        if (local_fp64 != 0u) atomicOr(&q_fp64, 1u);
         if (local_wide != 0u) atomicOr(&q_wide_mask, local_wide);
     }
     __syncthreads();
@@ -1117,8 +1124,8 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
     }
 
     // Load & Hadamard-rotate all 4 queries into s.q with per-head power-of-2 / FP64 protection.
-    volta_prepare_query<Warps>(a, first, last, head, s.q, s.q_inv_exp, s.q_scaled, s.q_wide_mask,
-                               active);
+    volta_prepare_query<Warps>(a, first, last, head, s.q, s.q_inv_exp, s.q_unscale, s.q_fp64,
+                               s.q_wide_mask, active);
 
     const int end = Dense ? (max(max(s.pos[0], s.pos[1]), max(s.pos[2], s.pos[3])) + 1) : count * 4;
     const int total_tiles = (end + N - 1) / N;
@@ -1229,7 +1236,8 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
     auto deposit_scales_warp0 = [&](int ns, std::uint8_t ks0, std::uint8_t ks1, std::uint8_t vs0,
                                     std::uint8_t vs1, bool ok) {
         const int sr        = lane & 15;
-        const unsigned k_hi = __ballot_sync(0xffffffffu, lane < 16 && ok && (ks0 >= 220u || ks1 >= 220u));
+        const unsigned k_hi = __ballot_sync(
+            0xffffffffu, lane < 16 && ok && (ks0 < 60u || ks0 > 190u || ks1 < 60u || ks1 > 190u));
         const unsigned nan0 = __ballot_sync(0xffffffffu, lane >= 16 && ok && vs0 == 255u);
         const unsigned nan1 = __ballot_sync(0xffffffffu, lane >= 16 && ok && vs1 == 255u);
         int mv0             = (lane >= 16 && ok && vs0 != 255u) ? int(vs0) : -1;
@@ -1246,15 +1254,17 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
         if (lane < 16) {
             s.ks_code[sr][0] = ok ? ks0 : 0u;
             s.ks_code[sr][1] = ok ? ks1 : 0u;
-            // Bake exact 1/16 attention factor (2^-4) into s.ks: 2^(ks - 123) is normal FP32 for ks in [0, 219].
-            s.ks[sr][0] =
-                (ok && ks0 <= 219u) ? __uint_as_float(unsigned(int(ks0) + 4) << 23) : 0.0f;
-            s.ks[sr][1] =
-                (ok && ks1 <= 219u) ? __uint_as_float(unsigned(int(ks1) + 4) << 23) : 0.0f;
+            // Bake exact 1/16 attention factor (2^-4) into s.ks: 2^(ks - 123) is normal FP32 for ks in [60, 190].
+            s.ks[sr][0] = (ok && ks0 >= 60u && ks0 <= 190u)
+                              ? __uint_as_float(unsigned(int(ks0) + 4) << 23)
+                              : 0.0f;
+            s.ks[sr][1] = (ok && ks1 >= 60u && ks1 <= 190u)
+                              ? __uint_as_float(unsigned(int(ks1) + 4) << 23)
+                              : 0.0f;
             if (lane == 0) s.ks_high = (k_hi != 0u) ? 1u : 0u;
         } else {
-            const int u0               = mv0 >= 0 ? (134 - mv0) : kKeepExponent;
-            const int u1               = mv1 >= 0 ? (134 - mv1) : kKeepExponent;
+            const int u0               = mv0 >= 0 ? (149 - mv0) : kKeepExponent;
+            const int u1               = mv1 >= 0 ? (149 - mv1) : kKeepExponent;
             const std::uint8_t sp0     = (nan0 != 0u) ? 255u : (mv0 >= 0 ? std::uint8_t(mv0 - minv0) : 0u);
             const std::uint8_t sp1     = (nan1 != 0u) ? 255u : (mv1 >= 0 ? std::uint8_t(mv1 - minv1) : 0u);
             s.vs_raw[ns][0][sr]        = ok ? vs0 : 0u;
@@ -1363,19 +1373,20 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         volta_qpn_mma(score, qa[2 * j], qa[2 * j + 1], klo[j], khi[j]);
                 }
 
-                // Apply UE8M0 group scale (with 1/16 folded in) and combine k_half=0 and k_half=1.
-                // Fast path (ks <= 219 and unscaled Q): |partial| < 2^120, impossible to overflow FP32.
-                // Cold path (ks >= 220 or scaled/wide Q): combine group partials in FP64 so large
-                // opposing groups cancel exactly before FP32 softmax, and wide-range Q runs FP64 QK.
+                // Apply UE8M0 group scale (with 1/16 folded in) + exact power-of-2 Q unscale and combine k_half=0/1.
+                // Fast path (ks in [60, 190] and inv_exp in [-30, 25]): |score * sc * qu| in [2^-124, 2^116],
+                // impossible to overflow or underflow FP32. Cold path runs exact FP64 group combine / wide-Q dot.
                 float kept[4];
-                if (__builtin_expect(s.ks_high == 0u && s.q_scaled == 0u, true)) {
+                if (__builtin_expect(s.ks_high == 0u && s.q_fp64 == 0u, true)) {
+                    const float qu0 = s.q_unscale[warp * 8 + m0];
+                    const float qu1 = s.q_unscale[warp * 8 + m1];
 #pragma unroll
                     for (int kq = 0; kq < 4; ++kq) {
                         const int key  = key_half * 8 + col_a + (kq & 1) + 4 * (kq >> 1);
                         const float sc = s.ks[key][k_half];
                         const int e0   = (kq & 1) + 4 * (kq >> 1);
-                        score[e0] *= sc;
-                        score[e0 + 2] *= sc;
+                        score[e0] *= (sc * qu0);
+                        score[e0 + 2] *= (sc * qu1);
                     }
 #pragma unroll
                     for (int j = 0; j < 4; ++j) {
@@ -1503,16 +1514,15 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 log2_al_a                 = k_half ? other_log2_al : my_log2_al;
                 log2_al_b                 = k_half ? my_log2_al : other_log2_al;
 
-                // Single warp-wide fast-path test: with u_tile = 134 - mv_max, Band 0 holds exact
-                // 10-bit normal FP16 down to p >= 2^(-29 + cur_sp + cur_du) with zero overhead.
-                const int cur_sp  = int(s.vs_spread[t & 1][k_half]);
-                const int cur_usl = s.u_tile[t & 1][k_half];
-                cur_usl_saved     = cur_usl;
-                const int cur_du  = (!first_active && cur_usl != kKeepExponent) ? (cur_usl - u_cur) : 0;
-                const int sp_du   = cur_sp + cur_du;
-                const int sp_du_max = max(sp_du, __shfl_xor_sync(0xffffffffu, sp_du, 8));
-                const int thr_exp_tile = min(-15, max(-29, -29 + sp_du_max));
-                const float p_thr_tile = __uint_as_float(unsigned(thr_exp_tile + 127) << 23);
+                // Single warp-wide fast-path test: V-scale is applied directly to B (V) so A (P)
+                // stays pure (p * 2^15) in exact 10-bit normal FP16 down to p >= 2^-29 regardless of
+                // vs_spread or cur_du (as long as cur_sp + cur_du <= 14).
+                const int cur_sp          = int(s.vs_spread[t & 1][k_half]);
+                const int cur_usl         = s.u_tile[t & 1][k_half];
+                cur_usl_saved             = cur_usl;
+                const int cur_du          = (!first_active && cur_usl != kKeepExponent) ? (cur_usl - u_cur) : 0;
+                const int sp_du           = cur_sp + cur_du;
+                constexpr float p_thr_tile = 0x1p-29f;
 
                 const bool m_r0 = (l2p0 <= -138.0f && l2p0 >= -300.0f);
                 const bool m_r1 = (l2p1 <= -138.0f && l2p1 >= -300.0f);
@@ -1520,7 +1530,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 const bool m_r3 = (l2p3 <= -138.0f && l2p3 >= -300.0f);
 
                 const bool fast_lane =
-                    (cur_usl != kKeepExponent) && (cur_du >= 0 && cur_du <= 4) && (sp_du <= 14) &&
+                    (cur_usl != kKeepExponent) && (cur_du >= 0 && cur_du <= 14) && (sp_du <= 22) &&
                     (log2_al_a >= -100.0f && log2_al_b >= -100.0f) &&
                     (first_active || u_cur >= 0 || (log2_al_a == 0.0f && log2_al_b == 0.0f)) &&
                     !(p0 > 0.0f && p0 < p_thr_tile) && !(p1 > 0.0f && p1 < p_thr_tile) &&
@@ -1541,10 +1551,10 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         const int u_g0 = s.u_tile[t & 1][0];
                         const int u_g1 = s.u_tile[t & 1][1];
                         const int mv_tile_max =
-                            max(u_g0 == kKeepExponent ? -1 : (134 - u_g0),
-                                u_g1 == kKeepExponent ? -1 : (134 - u_g1));
+                            max(u_g0 == kKeepExponent ? -1 : (149 - u_g0),
+                                u_g1 == kKeepExponent ? -1 : (149 - u_g1));
                         const float l2p_floor =
-                            (s.vs_spread[t & 1][0] > 14u || s.vs_spread[t & 1][1] > 14u)
+                            (s.vs_spread[t & 1][0] > 22u || s.vs_spread[t & 1][1] > 22u)
                                 ? -300.0f
                                 : (mv_tile_max >= 0 ? float(-40 - mv_tile_max) : 1.0f);
                         r0_l2 = m_r0 && (l2p0 >= l2p_floor);
@@ -1557,7 +1567,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         __any_sync(0xffffffffu, !(bl == 0.0f) || log2_al_a != 0.0f ||
                                                     log2_al_b != 0.0f || my_rescued) != 0;
 
-                    const bool u_will_shift = !first_active && (cur_du < 0 || cur_du > 4);
+                    const bool u_will_shift = !first_active && (cur_du < 0 || cur_du > 14);
                     u_pred = (first_active || u_will_shift) ? cur_usl : u_cur;
                     // Vote negative_u across both V-scale groups and low_p across all 8 GQA heads
                     // separately: each head multiplies into both k_half=0 and k_half=1 V groups.
@@ -1572,8 +1582,8 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                     const bool l2p_low  = negative_u && low_p;
                     const int eff_sp_du = cur_sp + (cur_usl - u_pred);
                     force_full_fp32 =
-                        __any_sync(0xffffffffu, cur_usl == kKeepExponent || cur_sp > 14 ||
-                                                    eff_sp_du > 14 || log2_al_a < -100.0f ||
+                        __any_sync(0xffffffffu, cur_usl == kKeepExponent || cur_sp > 22 ||
+                                                    eff_sp_du > 22 || log2_al_a < -100.0f ||
                                                     log2_al_b < -100.0f || my_rescued || l2p_low) !=
                         0;
                     may_u_clamp =
@@ -1601,23 +1611,11 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         boost_b               = k_half ? my_boost : other_boost;
                         any_boost             = __any_sync(0xffffffffu, my_boost != 0) != 0;
 
-                        const int u_eff_my = u_pred;
-                        const int u_eff_ot = __shfl_xor_sync(0xffffffffu, u_eff_my, 8);
-                        const auto key_p_thr0 = [&](int kj) {
-                            const int ev0 = int(s.vs_raw[t & 1][k_half][kj]) - 134 + u_eff_my;
-                            const int ev1 = int(s.vs_raw[t & 1][k_half ^ 1][kj]) - 134 + u_eff_ot;
-                            const int e   = min(-15, max(-29, -29 - min(ev0, ev1))) - my_boost;
-                            return __uint_as_float(unsigned(e + 127) << 23);
-                        };
-                        const float pt0 = key_p_thr0(sm_k0);
-                        const float pt1 = key_p_thr0(sm_k0 + 1);
-                        const float pt2 = key_p_thr0(sm_k0 + 4);
-                        const float pt3 = key_p_thr0(sm_k0 + 5);
-
-                        const bool b2_0 = (p0 > 0.0f && p0 < pt0) || r0_l2;
-                        const bool b2_1 = (p1 > 0.0f && p1 < pt1) || r1_l2;
-                        const bool b2_2 = (p2 > 0.0f && p2 < pt2) || r2_l2;
-                        const bool b2_3 = (p3 > 0.0f && p3 < pt3) || r3_l2;
+                        const float pt  = __uint_as_float(unsigned(-29 - my_boost + 127) << 23);
+                        const bool b2_0 = (p0 > 0.0f && p0 < pt) || r0_l2;
+                        const bool b2_1 = (p1 > 0.0f && p1 < pt) || r1_l2;
+                        const bool b2_2 = (p2 > 0.0f && p2 < pt) || r2_l2;
+                        const bool b2_3 = (p3 > 0.0f && p3 < pt) || r3_l2;
                         const bool b0_0 = !b2_0 && !(p0 == 0.0f);
                         const bool b0_1 = !b2_1 && !(p1 == 0.0f);
                         const bool b0_2 = !b2_2 && !(p2 == 0.0f);
@@ -1708,7 +1706,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                     }
                 } else {
                     const int tile_spread   = int(s.vs_spread[t & 1][k_half]);
-                    const bool tile_wide    = (tile_spread > 14);
+                    const bool tile_wide    = (tile_spread > 22);
                     const bool ran_eff_scan = force_full_fp32 || tile_wide;
                     int my_max              = -1;
                     int eff_max             = -10000;
@@ -1720,7 +1718,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                             u_tile = u_cur;
                         } else {
                             u_tile = u_slot;
-                            my_max = 134 - u_slot;
+                            my_max = 149 - u_slot;
                         }
                     } else {
                         // Compute incoming tile's effective log2(|p * V|) contribution exponent range
@@ -1847,7 +1845,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                             force_full_fp32 &&
                             ((eff_min < 9000 && eff_min + u_cur < -115) ||
                              (eff_max > -9000 && eff_max + u_cur > 118));
-                        const bool need_guard = (du < 0 || du > 4) || (u_cur < 0 && any_al_lt1) ||
+                        const bool need_guard = (du < 0 || du > 14) || (u_cur < 0 && any_al_lt1) ||
                                                 any_al_tiny || in_needs_u;
                         if (__builtin_expect(!need_guard, true)) {
                             u_next = u_cur;
@@ -1922,7 +1920,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                                     u_next = max(u_next, u_cap);
                                 }
                             } else {
-                                u_next = (du >= 0 && du <= 4) || (du < 0 && !tile_has_prob) ? u_cur
+                                u_next = (du >= 0 && du <= 14) || (du < 0 && !tile_has_prob) ? u_cur
                                                                                             : u_tile;
                                 const int max_up_u = u_cur + max(0, 60 - exp_max_eff);
                                 if (u_cur < 0 && exp_min_eff + (u_next - u_cur) < -100) {
@@ -1997,19 +1995,15 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                     const unsigned* sp_warp = s.sp16 + warp * 64;
                     const uint4 pa0         = *reinterpret_cast<const uint4*>(sp_warp + pos * 8);
                     const uint4 pa1         = *reinterpret_cast<const uint4*>(sp_warp + pos * 8 + 4);
-                    const unsigned pa[8]{pa0.x, pa0.y, pa0.z, pa0.w, pa1.x, pa1.y, pa1.z, pa1.w};
-                    const uint4 vq0 = *reinterpret_cast<const uint4*>(s.vs_h16[t & 1][k_half]);
-                    const uint4 vq1 = *reinterpret_cast<const uint4*>(s.vs_h16[t & 1][k_half] + 8);
-                    const unsigned vq[8]{vq0.x, vq0.y, vq0.z, vq0.w, vq1.x, vq1.y, vq1.z, vq1.w};
+                    const unsigned a_frag[4][2]{
+                        {pa0.x, pa0.y}, {pa0.z, pa0.w}, {pa1.x, pa1.y}, {pa1.z, pa1.w}};
                     const __half2 pk2 =
                         __float2half2_rn(__uint_as_float(unsigned(du_tile + 127) << 23));
-                    unsigned a_frag[4][2];
+                    const __half* vs_row = s.vs_h16[t & 1][k_half];
+                    __half2 vq_st[4];
 #pragma unroll
-                    for (int h2 = 0; h2 < 8; ++h2) {
-                        const __half2 av =
-                            __hmul2(*reinterpret_cast<const __half2*>(&pa[h2]),
-                                    __hmul2(pk2, *reinterpret_cast<const __half2*>(&vq[h2])));
-                        a_frag[h2 >> 1][h2 & 1] = *reinterpret_cast<const unsigned*>(&av);
+                    for (int st = 0; st < 4; ++st) {
+                        vq_st[st] = __hmul2(__half2half2(vs_row[(lane & 3) + 4 * st]), pk2);
                     }
 
                     // PV: 8 dim blocks x 4 key steps = 32 row.row HMMA (0-way bank conflict).
@@ -2027,8 +2021,14 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         }
                         unsigned vlo[8], vhi[8];
 #pragma unroll
-                        for (int j = 0; j < 8; ++j)
+                        for (int j = 0; j < 8; ++j) {
                             fp8_u32_to_half2_u32(vcode[j], vlo[j], vhi[j]);
+                            const __half2 sc = vq_st[j & 3];
+                            const __half2 l2 = __hmul2(*reinterpret_cast<const __half2*>(&vlo[j]), sc);
+                            const __half2 h2 = __hmul2(*reinterpret_cast<const __half2*>(&vhi[j]), sc);
+                            vlo[j]           = *reinterpret_cast<const unsigned*>(&l2);
+                            vhi[j]           = *reinterpret_cast<const unsigned*>(&h2);
+                        }
 #pragma unroll
                         for (int bi = 0; bi < 2; ++bi) {
 #pragma unroll

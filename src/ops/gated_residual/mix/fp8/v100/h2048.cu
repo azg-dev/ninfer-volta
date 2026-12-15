@@ -53,21 +53,20 @@ __device__ __forceinline__ int hc_pcol(int tok, int col) {
     return col ^ (tok & 5) ^ ((tok & 3) << 3);
 }
 
-// Branchless E4M3FN quad decode -> 2 half2 scaled by 2^-8 (exact for all E4M3FN codes including
+// SWAR E4M3FN quad decode -> 2 half2 scaled by 2^-8 (exact for all E4M3FN codes including
 // subnormals and 0x7f/0xff NaNs; 2^8 factor restored once in each kernel's FP32 epilogue).
 __device__ __forceinline__ void fp8_u32_to_half2x2(unsigned word, half2& h0, half2& h1) {
-    const unsigned b0 = word & 255u;
-    const unsigned b1 = (word >> 8) & 255u;
-    const unsigned b2 = (word >> 16) & 255u;
-    const unsigned b3 = (word >> 24) & 255u;
-    const unsigned p0 = __byte_perm(word, word, 0x0110);
-    const unsigned p1 = __byte_perm(word, word, 0x2332);
-    unsigned v0       = ((p0 << 8) & 0x80008000u) | ((p0 << 7) & 0x3f803f80u);
-    unsigned v1       = ((p1 << 8) & 0x80008000u) | ((p1 << 7) & 0x3f803f80u);
-    if ((b0 & 127u) == 127u) v0 |= 0x7fffu;
-    if ((b1 & 127u) == 127u) v0 |= 0x7fff0000u;
-    if ((b2 & 127u) == 127u) v1 |= 0x7fffu;
-    if ((b3 & 127u) == 127u) v1 |= 0x7fff0000u;
+    const unsigned p0       = __byte_perm(word, word, 0x0110);
+    const unsigned p1       = __byte_perm(word, word, 0x2332);
+    unsigned v0             = ((p0 << 8) & 0x80008000u) | ((p0 << 7) & 0x3f803f80u);
+    unsigned v1             = ((p1 << 8) & 0x80008000u) | ((p1 << 7) & 0x3f803f80u);
+    const unsigned nan_mask = ((word & 0x7f7f7f7fu) + 0x01010101u) & 0x80808080u;
+    if (__builtin_expect(nan_mask != 0u, false)) {
+        if (nan_mask & 0x00000080u) v0 |= 0x00007fffu;
+        if (nan_mask & 0x00008000u) v0 |= 0x7fff0000u;
+        if (nan_mask & 0x00800000u) v1 |= 0x00007fffu;
+        if (nan_mask & 0x80000000u) v1 |= 0x7fff0000u;
+    }
     h0 = *reinterpret_cast<const half2*>(&v0);
     h1 = *reinterpret_cast<const half2*>(&v1);
 }
@@ -142,21 +141,31 @@ __device__ __forceinline__ float dot_fp8_bf16_k16(float sum, uint4 codes, uint4 
 __device__ __forceinline__ uint4 bf16_u4_to_fp16_u4_err(uint4 raw, float& err_l1) {
     const unsigned words[4]{raw.x, raw.y, raw.z, raw.w};
     uint4 out;
-    auto* dst = reinterpret_cast<half2*>(&out);
+    auto* dst    = reinterpret_cast<half2*>(&out);
+    bool any_bad = false;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const unsigned w  = words[j];
         const unsigned lo = w & 0x7fffu;
         const unsigned hi = (w >> 16) & 0x7fffu;
         const float2 fv   = common::bf16x2_bits_to_float2(w);
-        const half2 hv    = __floats2half2_rn(fv.x, fv.y);
-        dst[j]            = hv;
-        if (__builtin_expect(lo >= 0x4780u || hi >= 0x4780u, false)) {
-            err_l1 = CUDART_INF_F;
-        } else if (__builtin_expect((lo != 0u && lo < 0x3700u) || (hi != 0u && hi < 0x3700u),
-                                    false)) {
-            const float2 hf = __half22float2(hv);
-            err_l1 += fabsf(fv.x - hf.x) + fabsf(fv.y - hf.y);
+        dst[j]            = __floats2half2_rn(fv.x, fv.y);
+        any_bad |= (lo != 0u && (lo - 0x3700u) >= 0x1080u) |
+                   (hi != 0u && (hi - 0x3700u) >= 0x1080u);
+    }
+    if (__builtin_expect(any_bad, false)) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned w  = words[j];
+            const unsigned lo = w & 0x7fffu;
+            const unsigned hi = (w >> 16) & 0x7fffu;
+            if (lo >= 0x4780u || hi >= 0x4780u) {
+                err_l1 = CUDART_INF_F;
+            } else if ((lo != 0u && lo < 0x3700u) || (hi != 0u && hi < 0x3700u)) {
+                const float2 fv = common::bf16x2_bits_to_float2(w);
+                const float2 hf = __half22float2(dst[j]);
+                err_l1 += fabsf(fv.x - hf.x) + fabsf(fv.y - hf.y);
+            }
         }
     }
     return out;
@@ -1380,7 +1389,7 @@ __global__ __launch_bounds__(256, 4) void hc_decode_fp8_weights_v100_kernel(
 // 1 CTA/token x 256 threads: optional Combine/Add + RMSNorm -> residual, inline w_inj dots -> j_out,
 // and exact per-token power-of-2 scaled z_fp16 for cuBLAS down + collapse.
 template <bool Combine, bool Unit, bool HasInject>
-__global__ __launch_bounds__(256, 2) void hc_prefill_prep_v100_kernel(
+__global__ __launch_bounds__(256, 4) void hc_prefill_prep_v100_kernel(
     hc::Operands o, const __nv_bfloat16* __restrict__ z_bf16,
     const __nv_bfloat16* __restrict__ w_inj, half* __restrict__ z_fp16,
     float* __restrict__ z_inv_out, std::uint8_t* __restrict__ z_fb_out,
@@ -1394,19 +1403,18 @@ __global__ __launch_bounds__(256, 2) void hc_prefill_prep_v100_kernel(
     const int lane          = tid & 31;
     const int elem          = tid * 8;
 
+    __shared__ uint4 s_z[kStreams][256];
     __shared__ float smem[8][kStreams];
     __shared__ float s_inv[kStreams];
     __shared__ unsigned s_wmax[8];
     __shared__ float s_el1[8];
     __shared__ float s_emax[8];
 
-    uint4 z_u4[kStreams];
     if constexpr (Combine) {
         const uint4 y_bits = __ldg(reinterpret_cast<const uint4*>(
             static_cast<const __nv_bfloat16*>(o.block) + std::int64_t(g_tok) * kWidth + elem));
         const auto y       = common::load_vec<common::Bf16x8Pack>(&y_bits);
-        float sq[kStreams]{};
-#pragma unroll
+#pragma unroll 1
         for (int s = 0; s < kStreams; ++s) {
             const std::int64_t row = std::int64_t(g_tok) * kStreams + s;
             // Ordinary load: o.input may alias o.residual in place.
@@ -1414,19 +1422,18 @@ __global__ __launch_bounds__(256, 2) void hc_prefill_prep_v100_kernel(
                 static_cast<const __nv_bfloat16*>(o.input) + row * kWidth + elem);
             auto h        = common::load_vec<common::Bf16x8Pack>(&h_bits);
             const float j = Unit ? 1.0f : o.injection[row];
+            float sq_s    = 0.0f;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
                 h.pair[p]    = hc::update<Kind>(h.pair[p], y.pair[p], j);
                 const auto f = __bfloat1622float2(h.pair[p]);
-                sq[s]        = fmaf(f.x, f.x, fmaf(f.y, f.y, sq[s]));
+                sq_s         = fmaf(f.x, f.x, fmaf(f.y, f.y, sq_s));
             }
-            z_u4[s] = common::load_vec<uint4>(&h);
+            const uint4 h_u4 = common::load_vec<uint4>(&h);
+            s_z[s][tid]      = h_u4;
             *reinterpret_cast<uint4*>(static_cast<__nv_bfloat16*>(o.residual) + row * kWidth +
-                                      elem) = z_u4[s];
-        }
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            const float v = common::warp_reduce_sum(sq[s]);
+                                      elem) = h_u4;
+            const float v                   = common::warp_reduce_sum(sq_s);
             if (lane == 0) smem[warp][s] = v;
         }
         __syncthreads();
@@ -1439,37 +1446,39 @@ __global__ __launch_bounds__(256, 2) void hc_prefill_prep_v100_kernel(
             stream_inv_out[std::int64_t(tok) * kStreams + tid] = inv;
         }
         __syncthreads();
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
+    }
+
+    unsigned local_max    = 0u;
+    unsigned local_min_nz = 0x7fffu;
+    float dots[kStreams]{};
+    const auto* zx = z_bf16 + std::int64_t(g_tok) * kTotal;
+#pragma unroll 1
+    for (int s = 0; s < kStreams; ++s) {
+        uint4 cur;
+        if constexpr (Combine) {
             const uint4 gain_bits = __ldg(reinterpret_cast<const uint4*>(
                 static_cast<const __nv_bfloat16*>(o.weight) + s * kWidth + elem));
             const auto gain = common::load_vec<common::Bf16x8Pack>(&gain_bits);
-            const auto h    = common::load_vec<common::Bf16x8Pack>(&z_u4[s]);
+            const uint4 h_u4 = s_z[s][tid];
+            const auto h    = common::load_vec<common::Bf16x8Pack>(&h_u4);
             const float inv = s_inv[s];
             common::Bf16x8Pack norm;
 #pragma unroll
             for (int p = 0; p < 4; ++p) norm.pair[p] = hc::normalize_pair(h.pair[p], gain.pair[p], inv);
-            z_u4[s] = common::load_vec<uint4>(&norm);
+            cur = common::load_vec<uint4>(&norm);
+        } else {
+            cur = __ldg(reinterpret_cast<const uint4*>(zx + s * kWidth + elem));
         }
-    } else {
-        const auto* zx = z_bf16 + std::int64_t(g_tok) * kTotal;
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            z_u4[s] = __ldg(reinterpret_cast<const uint4*>(zx + s * kWidth + elem));
-        }
-    }
+        s_z[s][tid] = cur;
 
-    unsigned local_max = 0u;
-    float dots[kStreams]{};
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        const unsigned words[4]{z_u4[s].x, z_u4[s].y, z_u4[s].z, z_u4[s].w};
+        const unsigned words[4]{cur.x, cur.y, cur.z, cur.w};
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const unsigned w  = words[i];
             const unsigned lo = w & 0x7fffu;
             const unsigned hi = (w >> 16) & 0x7fffu;
             local_max         = max(local_max, max(lo, hi));
+            local_min_nz      = min(local_min_nz, min(lo ? lo : 0x7fffu, hi ? hi : 0x7fffu));
         }
         if constexpr (HasInject) {
             const float2 x0 = common::bf16x2_bits_to_float2(words[0]);
@@ -1539,29 +1548,35 @@ __global__ __launch_bounds__(256, 2) void hc_prefill_prep_v100_kernel(
         }
     }
 
-    float err_l1  = 0.0f;
-    float err_max = 0.0f;
-    auto* z_dst   = z_fp16 + std::int64_t(tok) * kTotal;
-#pragma unroll
+    float err_l1         = 0.0f;
+    float err_max        = 0.0f;
+    auto* z_dst          = z_fp16 + std::int64_t(tok) * kTotal;
+    const bool check_err = (!z_fb) && (local_min_nz < min_exact_u);
+#pragma unroll 1
     for (int s = 0; s < kStreams; ++s) {
         uint4 out{};
         if (!z_fb) {
-            const unsigned words[4]{z_u4[s].x, z_u4[s].y, z_u4[s].z, z_u4[s].w};
+            const uint4 cur = s_z[s][tid];
+            const unsigned words[4]{cur.x, cur.y, cur.z, cur.w};
             auto* h = reinterpret_cast<half2*>(&out);
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float2 f = common::bf16x2_bits_to_float2(words[i]);
                 h[i]           = __floats2half2_rn(f.x * z_scale, f.y * z_scale);
-                const unsigned lo = words[i] & 0x7fffu;
-                const unsigned hi = (words[i] >> 16) & 0x7fffu;
-                if (__builtin_expect((lo != 0u && lo < min_exact_u) ||
-                                         (hi != 0u && hi < min_exact_u),
-                                     false)) {
-                    const float2 hf = __half22float2(h[i]);
-                    const float ex  = fabsf(f.x - hf.x * z_inv);
-                    const float ey  = fabsf(f.y - hf.y * z_inv);
-                    err_l1 += ex + ey;
-                    err_max = fmaxf(err_max, fmaxf(ex, ey));
+            }
+            if (__builtin_expect(check_err, false)) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const unsigned lo = words[i] & 0x7fffu;
+                    const unsigned hi = (words[i] >> 16) & 0x7fffu;
+                    if ((lo != 0u && lo < min_exact_u) || (hi != 0u && hi < min_exact_u)) {
+                        const float2 f  = common::bf16x2_bits_to_float2(words[i]);
+                        const float2 hf = __half22float2(h[i]);
+                        const float ex  = fabsf(f.x - hf.x * z_inv);
+                        const float ey  = fabsf(f.y - hf.y * z_inv);
+                        err_l1 += ex + ey;
+                        err_max = fmaxf(err_max, fmaxf(ex, ey));
+                    }
                 }
             }
         }

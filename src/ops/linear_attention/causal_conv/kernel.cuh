@@ -145,7 +145,15 @@ causal_conv1d_prefill_vec8_kernel(const __nv_bfloat16* __restrict__ x,
             acc1 = fmaf(__uint_as_float(w1b[i] & 0xFFFF0000U), __uint_as_float(x1b[i] & 0xFFFF0000U), acc1);
             acc1 = fmaf(__uint_as_float(w2b[i] & 0xFFFF0000U), __uint_as_float(x2b[i] & 0xFFFF0000U), acc1);
             acc1 = fmaf(__uint_as_float(w3b[i] & 0xFFFF0000U), __uint_as_float(x3b[i] & 0xFFFF0000U), acc1);
-            out_p[i] = common::bf16x2_rn(common::silu(acc0), common::silu(acc1));
+            const auto conv_silu = [](float v) -> float {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+                if (__builtin_expect(v > -88.0f && v < 88.0f, true)) {
+                    return __fdividef(v, 1.0f + __expf(-v));
+                }
+#endif
+                return common::silu(v);
+            };
+            out_p[i] = common::bf16x2_rn(conv_silu(acc0), conv_silu(acc1));
         }
         *col.at(t) = out_v;
         x0 = x1;

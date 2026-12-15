@@ -131,8 +131,8 @@ __global__ __launch_bounds__(256,
     float mq = 0.f, mk = 0.f;
 #    pragma unroll
     for (int i = 0; i < 8; ++i) {
-        const __nv_bfloat16 qb              = __float2bfloat16_rn(q[i]);
-        const __nv_bfloat16 kb              = __float2bfloat16_rn(k[i]);
+        const __nv_bfloat16 qb              = common::bf16_rn(q[i]);
+        const __nv_bfloat16 kb              = common::bf16_rn(k[i]);
         sm.qk.q[vector_index(row, col + i)] = qb;
         sm.qk.k[vector_index(row, col + i)] = kb;
         q_rep[i]                            = __bfloat162float(qb);

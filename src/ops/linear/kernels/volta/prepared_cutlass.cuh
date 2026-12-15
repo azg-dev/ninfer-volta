@@ -217,14 +217,20 @@ __global__ __launch_bounds__(256, 2) void volta_finish_gemm_vec8(
         if constexpr (Paired) {
             const float4 u0 = __ldg(reinterpret_cast<const float4*>(values + base + rows));
             const float4 u1 = __ldg(reinterpret_cast<const float4*>(values + base + rows + 4));
-            out_h2[0] = common::bf16x2_rn(common::silu(g0) * (u0.x * inv * wf1_lo.x),
-                                          common::silu(g1) * (u0.y * inv * wf1_lo.y));
-            out_h2[1] = common::bf16x2_rn(common::silu(g2) * (u0.z * inv * wf1_lo.z),
-                                          common::silu(g3) * (u0.w * inv * wf1_lo.w));
-            out_h2[2] = common::bf16x2_rn(common::silu(g4) * (u1.x * inv * wf1_hi.x),
-                                          common::silu(g5) * (u1.y * inv * wf1_hi.y));
-            out_h2[3] = common::bf16x2_rn(common::silu(g6) * (u1.z * inv * wf1_hi.z),
-                                          common::silu(g7) * (u1.w * inv * wf1_hi.w));
+            const auto fast_silu = [](float v) -> float {
+                if (__builtin_expect(v > -88.0f && v < 88.0f, true)) {
+                    return __fdividef(v, 1.0f + __expf(-v));
+                }
+                return common::silu(v);
+            };
+            out_h2[0] = common::bf16x2_rn(fast_silu(g0) * (u0.x * inv * wf1_lo.x),
+                                          fast_silu(g1) * (u0.y * inv * wf1_lo.y));
+            out_h2[1] = common::bf16x2_rn(fast_silu(g2) * (u0.z * inv * wf1_lo.z),
+                                          fast_silu(g3) * (u0.w * inv * wf1_lo.w));
+            out_h2[2] = common::bf16x2_rn(fast_silu(g4) * (u1.x * inv * wf1_hi.x),
+                                          fast_silu(g5) * (u1.y * inv * wf1_hi.y));
+            out_h2[3] = common::bf16x2_rn(fast_silu(g6) * (u1.z * inv * wf1_hi.z),
+                                          fast_silu(g7) * (u1.w * inv * wf1_hi.w));
             common::store_vec(output.at(row, token), packed);
         } else if constexpr (std::is_same_v<Epilogue, LinearResidualAddEpilogue>) {
             const auto* res_ptr = epilogue.residual.data +

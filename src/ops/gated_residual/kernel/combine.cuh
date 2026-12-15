@@ -10,10 +10,10 @@ template <Form Kind>
 __device__ __forceinline__ __nv_bfloat162 update(__nv_bfloat162 h, __nv_bfloat162 y, float j) {
     const float2 a = __bfloat1622float2(h), b = __bfloat1622float2(y);
     if constexpr (Kind == Form::AddNorm)
-        return __floats2bfloat162_rn(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y));
+        return common::bf16x2_rn(__fadd_rn(a.x, b.x), __fadd_rn(a.y, b.y));
     else {
         const float2 value{__fmaf_rn(j, b.x, a.x), __fmaf_rn(j, b.y, a.y)};
-        __nv_bfloat16 x = __float2bfloat16_rn(value.x), y_out = __float2bfloat16_rn(value.y);
+        __nv_bfloat16 x = common::bf16_rn(value.x), y_out = common::bf16_rn(value.y);
         const bool mx = (__float_as_uint(value.x) & 0xffffu) == 0x8000u;
         const bool my = (__float_as_uint(value.y) & 0xffffu) == 0x8000u;
         // A power-of-two coefficient preserves the BF16 significand. Addition near
