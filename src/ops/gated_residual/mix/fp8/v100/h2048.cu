@@ -1451,7 +1451,6 @@ __global__ __launch_bounds__(256, 4) void hc_prefill_prep_v100_kernel(
     unsigned local_max    = 0u;
     unsigned local_min_nz = 0x7fffu;
     float dots[kStreams]{};
-    const auto* zx = z_bf16 + std::int64_t(g_tok) * kTotal;
 #pragma unroll 1
     for (int s = 0; s < kStreams; ++s) {
         uint4 cur;
@@ -1467,7 +1466,8 @@ __global__ __launch_bounds__(256, 4) void hc_prefill_prep_v100_kernel(
             for (int p = 0; p < 4; ++p) norm.pair[p] = hc::normalize_pair(h.pair[p], gain.pair[p], inv);
             cur = common::load_vec<uint4>(&norm);
         } else {
-            cur = __ldg(reinterpret_cast<const uint4*>(zx + s * kWidth + elem));
+            const auto* zx = z_bf16 + std::int64_t(g_tok) * kTotal;
+            cur            = __ldg(reinterpret_cast<const uint4*>(zx + s * kWidth + elem));
         }
         s_z[s][tid] = cur;
 

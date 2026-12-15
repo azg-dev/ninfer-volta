@@ -1530,7 +1530,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                 const bool m_r3 = (l2p3 <= -138.0f && l2p3 >= -300.0f);
 
                 const bool fast_lane =
-                    (cur_usl != kKeepExponent) && (cur_du >= 0 && cur_du <= 14) && (sp_du <= 22) &&
+                    (cur_usl != kKeepExponent) && (cur_du >= 0 && cur_du <= 14) && (sp_du <= 14) &&
                     (log2_al_a >= -100.0f && log2_al_b >= -100.0f) &&
                     (first_active || u_cur >= 0 || (log2_al_a == 0.0f && log2_al_b == 0.0f)) &&
                     !(p0 > 0.0f && p0 < p_thr_tile) && !(p1 > 0.0f && p1 < p_thr_tile) &&
@@ -1554,7 +1554,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                             max(u_g0 == kKeepExponent ? -1 : (149 - u_g0),
                                 u_g1 == kKeepExponent ? -1 : (149 - u_g1));
                         const float l2p_floor =
-                            (s.vs_spread[t & 1][0] > 22u || s.vs_spread[t & 1][1] > 22u)
+                            (s.vs_spread[t & 1][0] > 14u || s.vs_spread[t & 1][1] > 14u)
                                 ? -300.0f
                                 : (mv_tile_max >= 0 ? float(-40 - mv_tile_max) : 1.0f);
                         r0_l2 = m_r0 && (l2p0 >= l2p_floor);
@@ -1567,7 +1567,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                         __any_sync(0xffffffffu, !(bl == 0.0f) || log2_al_a != 0.0f ||
                                                     log2_al_b != 0.0f || my_rescued) != 0;
 
-                    const bool u_will_shift = !first_active && (cur_du < 0 || cur_du > 14);
+                    const bool u_will_shift = !first_active && (cur_du < 0 || cur_sp + cur_du > 14);
                     u_pred = (first_active || u_will_shift) ? cur_usl : u_cur;
                     // Vote negative_u across both V-scale groups and low_p across all 8 GQA heads
                     // separately: each head multiplies into both k_half=0 and k_half=1 V groups.
@@ -1582,8 +1582,8 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                     const bool l2p_low  = negative_u && low_p;
                     const int eff_sp_du = cur_sp + (cur_usl - u_pred);
                     force_full_fp32 =
-                        __any_sync(0xffffffffu, cur_usl == kKeepExponent || cur_sp > 22 ||
-                                                    eff_sp_du > 22 || log2_al_a < -100.0f ||
+                        __any_sync(0xffffffffu, cur_usl == kKeepExponent || cur_sp > 14 ||
+                                                    eff_sp_du > 14 || log2_al_a < -100.0f ||
                                                     log2_al_b < -100.0f || my_rescued || l2p_low) !=
                         0;
                     may_u_clamp =
@@ -1706,7 +1706,7 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                     }
                 } else {
                     const int tile_spread   = int(s.vs_spread[t & 1][k_half]);
-                    const bool tile_wide    = (tile_spread > 22);
+                    const bool tile_wide    = (tile_spread > 14);
                     const bool ran_eff_scan = force_full_fp32 || tile_wide;
                     int my_max              = -1;
                     int eff_max             = -10000;
@@ -1845,8 +1845,9 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                             force_full_fp32 &&
                             ((eff_min < 9000 && eff_min + u_cur < -115) ||
                              (eff_max > -9000 && eff_max + u_cur > 118));
-                        const bool need_guard = (du < 0 || du > 14) || (u_cur < 0 && any_al_lt1) ||
-                                                any_al_tiny || in_needs_u;
+                        const bool need_guard = (du < 0 || tile_spread + du > 14) ||
+                                                (u_cur < 0 && any_al_lt1) || any_al_tiny ||
+                                                in_needs_u;
                         if (__builtin_expect(!need_guard, true)) {
                             u_next = u_cur;
                         } else {
@@ -1920,8 +1921,10 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
                                     u_next = max(u_next, u_cap);
                                 }
                             } else {
-                                u_next = (du >= 0 && du <= 14) || (du < 0 && !tile_has_prob) ? u_cur
-                                                                                            : u_tile;
+                                u_next =
+                                    (du >= 0 && tile_spread + du <= 14) || (du < 0 && !tile_has_prob)
+                                        ? u_cur
+                                        : u_tile;
                                 const int max_up_u = u_cur + max(0, 60 - exp_max_eff);
                                 if (u_cur < 0 && exp_min_eff + (u_next - u_cur) < -100) {
                                     const int lift_u = min(min(0, u_tile_safe), max_up_u);

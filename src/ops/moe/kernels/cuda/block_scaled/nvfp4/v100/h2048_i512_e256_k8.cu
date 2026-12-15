@@ -35,7 +35,7 @@ using v100::inverse_pow2;
 using v100::nvfp4_word_to_half2x4;
 
 __device__ __forceinline__ float v100_silu(float x) {
-    if (__builtin_expect(x > -88.0f && x < 88.0f, true)) {
+    if (__builtin_expect(x > -87.0f && x < 88.0f, true)) {
         return __fdividef(x, 1.0f + __expf(-x));
     }
     return common::silu(x);
@@ -2428,40 +2428,21 @@ __global__ __launch_bounds__(256, 2) void v100_decode_select_group_shared_down_k
     }
 }
 
+template <class Kernel>
+void ensure_dynamic_smem_for_context(Kernel kernel, int bytes) {
+    cudaFuncAttributes attr{};
+    CUDA_CHECK(cudaFuncGetAttributes(&attr, kernel));
+    if (attr.maxDynamicSharedSizeBytes < bytes) {
+        CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        (void)cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
+                                   cudaSharedmemCarveoutMaxShared);
+    }
+}
+
 void ensure_rs128_dynamic_smem(int bytes) {
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        CUDA_CHECK(cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-        (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout,
-                                   cudaSharedmemCarveoutMaxShared);
-        CUDA_CHECK(cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
-                                        cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-        (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
-                                   cudaFuncAttributePreferredSharedMemoryCarveout,
-                                   cudaSharedmemCarveoutMaxShared);
-        return;
-    }
-    static std::mutex mu;
-    static std::uint64_t configured_mask = 0u;
-    const std::uint64_t bit              = std::uint64_t(1) << dev;
-    {
-        std::lock_guard<std::mutex> lock(mu);
-        if (configured_mask & bit) return;
-    }
-    CUDA_CHECK(cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<true>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    CUDA_CHECK(cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
-                                    cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    (void)cudaFuncSetAttribute(grouped_prefill_rs128_v100<false>,
-                               cudaFuncAttributePreferredSharedMemoryCarveout,
-                               cudaSharedmemCarveoutMaxShared);
-    std::lock_guard<std::mutex> lock(mu);
-    configured_mask |= bit;
+    // Query current context's function attributes so cudaDeviceReset / context switches stay safe.
+    ensure_dynamic_smem_for_context(grouped_prefill_rs128_v100<true>, bytes);
+    ensure_dynamic_smem_for_context(grouped_prefill_rs128_v100<false>, bytes);
 }
 
 void ensure_static_smem_carveout() {

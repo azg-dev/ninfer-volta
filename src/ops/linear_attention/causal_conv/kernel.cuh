@@ -147,7 +147,7 @@ causal_conv1d_prefill_vec8_kernel(const __nv_bfloat16* __restrict__ x,
             acc1 = fmaf(__uint_as_float(w3b[i] & 0xFFFF0000U), __uint_as_float(x3b[i] & 0xFFFF0000U), acc1);
             const auto conv_silu = [](float v) -> float {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
-                if (__builtin_expect(v > -88.0f && v < 88.0f, true)) {
+                if (__builtin_expect(v > -87.0f && v < 88.0f, true)) {
                     return __fdividef(v, 1.0f + __expf(-v));
                 }
 #endif

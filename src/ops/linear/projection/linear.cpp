@@ -97,12 +97,14 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
     case QType::Q8_G32_FP16:
         detail::q8_dispatch(x, w, out, policy, stream);
         return;
-    case QType::BF16:
+    case QType::BF16: {
+        const auto launch = detail::select_bf16_launch(w.n, w.k, x.ne[1], policy);
 #if NINFER_TARGET_V100
         if (detail::try_launch_v100_bf16_cublas(x, w, out, workspace, stream)) return;
 #endif
-        detail::bf16_dispatch(x, w, out, policy, stream);
+        launch(x, w, out, stream);
         return;
+    }
     case QType::NVFP4:
         detail::nvfp4_dispatch(x, w, out, policy, workspace, stream);
         return;

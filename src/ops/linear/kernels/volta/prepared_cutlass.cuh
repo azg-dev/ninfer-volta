@@ -218,7 +218,7 @@ __global__ __launch_bounds__(256, Paired ? 2 : 4) void volta_finish_gemm_vec8(
             const float4 u0 = __ldg(reinterpret_cast<const float4*>(values + base + rows));
             const float4 u1 = __ldg(reinterpret_cast<const float4*>(values + base + rows + 4));
             const auto fast_silu = [](float v) -> float {
-                if (__builtin_expect(v > -88.0f && v < 88.0f, true)) {
+                if (__builtin_expect(v > -87.0f && v < 88.0f, true)) {
                     return __fdividef(v, 1.0f + __expf(-v));
                 }
                 return common::silu(v);
