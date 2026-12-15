@@ -35,7 +35,8 @@ constexpr int kRank    = 256;
 constexpr int kPartStride    = kRank + kStreams; // 260 (256 down + 4 inject rows)
 constexpr int kFusedGemvMaxM        = 2;
 constexpr int kFusedHmmaMaxM        = 16;
-constexpr int kFusedHmmaBatchedMaxM = 64;
+constexpr int kFusedHmmaBatchedMaxM = 16;   // fused HMMA only for decode/spec (M <= 16)
+constexpr int kCublasPrefillMinM    = 1025; // legacy prefill beats cuBLAS for 17 <= M <= 1024
 constexpr int kChunk                = 512;
 constexpr int kPrefillChunk         = 4096;
 constexpr int kDownSplitSmall       = 16;
@@ -1966,7 +1967,7 @@ std::size_t prefill_capacity_v100(int tokens, bool fused) {
 
 std::size_t capacity_v100_h2048(LinearPolicy, LinearPolicy, bool, int first, int last) {
     std::size_t peak = legacy_capacity_v100(first, last);
-    if (last > kFusedHmmaBatchedMaxM) {
+    if (last >= kCublasPrefillMinM) {
         peak = std::max(peak, prefill_capacity_v100(last, false));
     }
     return peak;
@@ -2147,7 +2148,7 @@ void launch_v100_h2048(Weights w, const Tensor& z, Tensor& out, Tensor* j, Works
     auto* x_base       = static_cast<__nv_bfloat16*>(out.data);
     float* j_base      = j ? static_cast<float*>(j->data) : nullptr;
 
-    if (total_m > kFusedHmmaBatchedMaxM && hc_cublas_can_launch(stream)) {
+    if (total_m >= kCublasPrefillMinM && hc_cublas_can_launch(stream)) {
         const auto mem = workspace.reserve(prefill_capacity_v100(total_m, false));
         MemoryArena local(mem);
         hc::Operands empty_o{};
@@ -2527,7 +2528,9 @@ std::size_t fused_capacity_v100_h2048(LinearPolicy down, LinearPolicy up, bool i
         cap = std::max(cap, layout.peak_bytes(1));
     }
     if (last > kFusedHmmaBatchedMaxM) {
-        cap = std::max(cap, prefill_capacity_v100(last, true));
+        if (last >= kCublasPrefillMinM) {
+            cap = std::max(cap, prefill_capacity_v100(last, true));
+        }
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc(DType::BF16, {kWidth, kStreams, last});
         (void)layout.alloc_bytes(
@@ -2642,7 +2645,7 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
         return;
     }
 
-    if (hc_cublas_can_launch(stream)) {
+    if (m >= kCublasPrefillMinM && hc_cublas_can_launch(stream)) {
         launch_prefill_cublas_v100<true>(w, o, nullptr, static_cast<__nv_bfloat16*>(x.data),
                                          j ? static_cast<float*>(j->data) : nullptr, m, arena,
                                          stream);

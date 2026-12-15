@@ -247,7 +247,7 @@ void launch_route_shape(const Tensor& x, const Weight& control, const ExpertRout
     } else if constexpr (S::hidden == 2048) {
         launch_router_h2048(x, control, storage.scores, stream);
 #elif NINFER_TARGET_V100
-    } else if constexpr (S::hidden == 2048 || S::hidden == 2560) {
+    } else if (tokens > 640 && (S::hidden == 2048 || S::hidden == 2560)) {
         const auto p = bf16_a16_operands(x, control);
         const LinearFloatTileOutput<S::score_rows> out{storage.scores, 0, 0};
         launch_bf16_volta_hmma(p, out, LinearIdentityEpilogue{}, stream);

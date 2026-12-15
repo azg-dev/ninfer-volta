@@ -89,7 +89,7 @@ void launch_prefill_output(const Tensor& x, const Tensor& weight, const Tensor& 
         };
         const std::int32_t chan_blocks = common::div_up(C / 8, kPairBlock);
         const std::int32_t tok_blocks  = common::div_up(T, kCausalConvPrefillTokenTile);
-        if (C % 8 == 0 && T >= 16 && out.data != x.data && chan_blocks <= 65535 &&
+        if (C % 8 == 0 && T >= 768 && out.data != x.data && chan_blocks <= 65535 &&
             aligned(x.data, 15u) && aligned(weight.data, 15u) &&
             aligned(conv_state_in.data, Indexed ? 3u : 15u) && aligned(out.data, 15u)) {
             const CausalConvContiguousOutput<uint4> out_map{reinterpret_cast<uint4*>(out.data),
@@ -216,7 +216,7 @@ void launch_prefill_split_geometry(const Tensor& x, const Tensor& weight,
     if constexpr ((Rows0 % 8) == 0 && (Rows1 % 8) == 0 && (Rows2 % 8) == 0) {
         const std::int32_t chan_blocks = common::div_up(C / 8, kPairBlock);
         const std::int32_t tok_blocks  = common::div_up(T, kCausalConvPrefillTokenTile);
-        if (T >= 16 && chan_blocks <= 65535 && aligned(x.data, 15u) && aligned(weight.data, 15u) &&
+        if (T >= 768 && chan_blocks <= 65535 && aligned(x.data, 15u) && aligned(weight.data, 15u) &&
             aligned(conv_state_in.data, Indexed ? 3u : 15u) && aligned(out0.data, 15u) &&
             aligned(out1.data, 15u) && aligned(out2.data, 15u)) {
             const CausalConvSplitOutput3<uint4, Rows0 / 8, Rows1 / 8, Rows2 / 8> out_map{

@@ -29,7 +29,7 @@ void launch_n64_k2048(const Inputs& in, GdnControlOutputs out, Plan plan, Scratc
         if (t <= 4) return launch_tiled_gemv<4, 256>(in, out, e.stream());
         return launch_tiled_gemv<8, 256>(in, out, e.stream());
     }
-    return launch_n64_k2048_v100_hmma(in, out, e.stream());
+    if (plan.split_k == 1) return launch_n64_k2048_v100_hmma(in, out, e.stream());
 #endif
     if (plan.kernel == Kernel::TiledGemv) {
 #if NINFER_TARGET_SPARK

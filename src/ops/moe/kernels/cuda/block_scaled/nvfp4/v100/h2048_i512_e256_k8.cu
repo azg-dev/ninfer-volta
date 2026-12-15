@@ -2448,9 +2448,10 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
         return;
     }
 
+    constexpr int kSplitMinTokens = 2560;
     const int assignments  = K * tokens;
     const int cols         = job_columns(tokens);
-    const bool use_split   = tokens > 512;
+    const bool use_split   = tokens > kSplitMinTokens;
     const auto& g          = s.experts.groups;
     grouped::Groups small_g = g;
     small_g.job_experts     = s.small_job_experts;
@@ -2506,6 +2507,11 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
             grouped_prefill_bn64_db32_v100<true><<<sm_blocks, 256, 0, stream>>>(
                 input, nullptr, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, small_g,
                 nullptr, s.product_fp32, nullptr);
+        } else if (cols == 64) {
+            const int blocks = std::min(max_jobs * (I / 64), execution.multiprocessor_count() * 4);
+            grouped_prefill_bn64_db32_v100<true><<<blocks, 256, 0, stream>>>(
+                input, nullptr, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, nullptr,
+                s.product_fp32, nullptr);
         } else {
             const int blocks = std::min(max_jobs * (I / 64), execution.multiprocessor_count() * 4);
             grouped_gate_up_prefill_bn32_v100<<<blocks, 256, 0, stream>>>(
@@ -2540,6 +2546,11 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
         grouped_prefill_bn64_db32_v100<false><<<sm_blocks, 256, 0, stream>>>(
             nullptr, s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback,
             experts.bank.down, small_g, coefficients, nullptr, s.experts.routed_sum);
+    } else if (cols == 64) {
+        const int blocks = std::min(max_jobs * (H / 128), execution.multiprocessor_count() * 4);
+        grouped_prefill_bn64_db32_v100<false><<<blocks, 256, 0, stream>>>(
+            nullptr, s.product_fp32, s.product_fp16, s.product_scale, s.product_fallback,
+            experts.bank.down, g, coefficients, nullptr, s.experts.routed_sum);
     } else {
         const int blocks = std::min(max_jobs * (H / 128), execution.multiprocessor_count() * 4);
         grouped_down_prefill_bn32_v100<<<blocks, 256, 0, stream>>>(
