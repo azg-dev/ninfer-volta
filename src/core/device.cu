@@ -1,6 +1,7 @@
 #include "core/device.h"
 
 #include <array>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -64,7 +65,9 @@ struct DeviceLifecycleRegistry {
     static constexpr int kMaxDevices   = 16;
     static constexpr int kMaxCallbacks = 16;
     std::mutex mu;
+    std::condition_variable cv;
     std::array<int, kMaxDevices> live_counts{};
+    std::array<bool, kMaxDevices> tearing_down{};
     std::array<DeviceTeardownFn, kMaxCallbacks> callbacks{};
     int callback_count = 0;
 };
@@ -77,7 +80,8 @@ DeviceLifecycleRegistry& device_lifecycle_registry() noexcept {
 void acquire_device_lifecycle(int device_id) noexcept {
     if (device_id < 0 || device_id >= DeviceLifecycleRegistry::kMaxDevices) return;
     auto& reg = device_lifecycle_registry();
-    std::lock_guard<std::mutex> lock(reg.mu);
+    std::unique_lock<std::mutex> lock(reg.mu);
+    reg.cv.wait(lock, [&] { return !reg.tearing_down[device_id]; });
     ++reg.live_counts[device_id];
 }
 
@@ -85,15 +89,27 @@ void release_device_lifecycle(int device_id) noexcept {
     if (device_id < 0 || device_id >= DeviceLifecycleRegistry::kMaxDevices) return;
     std::array<DeviceTeardownFn, DeviceLifecycleRegistry::kMaxCallbacks> snapshot{};
     int count = 0;
+    auto& reg = device_lifecycle_registry();
     {
-        auto& reg = device_lifecycle_registry();
         std::lock_guard<std::mutex> lock(reg.mu);
         if (reg.live_counts[device_id] <= 0) return;
         --reg.live_counts[device_id];
         if (reg.live_counts[device_id] != 0) return;
-        count = reg.callback_count;
+        reg.tearing_down[device_id] = true;
+        count                       = reg.callback_count;
         for (int i = 0; i < count; ++i) snapshot[i] = reg.callbacks[i];
     }
+    struct TeardownGuard {
+        DeviceLifecycleRegistry& reg;
+        int device_id;
+        ~TeardownGuard() {
+            {
+                std::lock_guard<std::mutex> lock(reg.mu);
+                reg.tearing_down[device_id] = false;
+            }
+            reg.cv.notify_all();
+        }
+    } guard{reg, device_id};
     for (int i = 0; i < count; ++i) snapshot[i](device_id);
 }
 

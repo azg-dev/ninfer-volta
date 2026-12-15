@@ -96,6 +96,29 @@ __device__ __forceinline__ float apply_fp8_scale_bits_256(float dot, unsigned bf
     return (dot * 256.0f) * sc;
 }
 
+// Check whether a nonzero down-projection conversion-error bound can perturb the BF16-rounded
+// SiLU output (including crossing a BF16 rounding midpoint or the non-monotonic SiLU minimum).
+__device__ __forceinline__ bool down_err_may_flip_bf16_silu(float acc, float dn_err_bound,
+                                                            __nv_bfloat16 row_scale) {
+    if (!isfinite(dn_err_bound) || !isfinite(acc)) return true;
+    if (dn_err_bound > 1e-5f * fabsf(acc)) return true;
+    const unsigned sc_bits = unsigned(__bfloat16_as_ushort(row_scale)) & 0x7fffu;
+    if (sc_bits == 0u) return false;
+    const float x_hat  = apply_fp8_row_scale_64(acc, row_scale);
+    const float dx_raw = fabsf(apply_fp8_row_scale_64(dn_err_bound, row_scale));
+    if (!isfinite(x_hat) || !isfinite(dx_raw) || dx_raw == 0.0f) return true;
+    const float dx = __fadd_ru(__fmul_ru(dx_raw, 1.0001f), 4.0f * 1.1920929e-7f * fabsf(x_hat));
+    if (!isfinite(dx)) return true;
+    const float x_lo = __fsub_rd(x_hat, dx);
+    const float x_hi = __fadd_ru(x_hat, dx);
+    if (!isfinite(x_lo) || !isfinite(x_hi)) return true;
+    const unsigned u_lo = __bfloat16_as_ushort(common::bf16_rn(common::silu(x_lo)));
+    const unsigned u_hi = __bfloat16_as_ushort(common::bf16_rn(common::silu(x_hi)));
+    if (u_lo != u_hi) return true;
+    if (x_lo <= -1.270f && x_hi >= -1.285f && u_lo != 0xbe8fu) return true;
+    return false;
+}
+
 __device__ __forceinline__ float dot_fp8_bf16_k16(float sum, uint4 codes, uint4 x0, uint4 x1) {
     const unsigned cw[4]{codes.x, codes.y, codes.z, codes.w};
     const unsigned xv[8]{x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
@@ -457,9 +480,10 @@ __global__ __launch_bounds__(256) void hc_down_reduce_v100_kernel(
         if constexpr (!StreamErr) z_err_l1 += err_buf[s * count + tok];
         acc += partials[(std::int64_t(s) * count + tok) * kRank + row];
     }
-    const float z_err_bound = 3.5f * z_err_l1;
+    const __nv_bfloat16 dn_sc = scales[row];
+    const float z_err_bound   = 3.5f * z_err_l1;
     const bool need_fb =
-        (z_err_bound > 0.0f) && (!isfinite(z_err_bound) || z_err_bound > 1e-5f * fabsf(acc));
+        (z_err_bound > 0.0f) && down_err_may_flip_bf16_silu(acc, z_err_bound, dn_sc);
     if (__builtin_expect(need_fb, false)) {
         acc            = 0.0f;
         const auto* zx = z_bf16 + std::int64_t(tok) * kTotal;
@@ -471,8 +495,7 @@ __global__ __launch_bounds__(256) void hc_down_reduce_v100_kernel(
             acc            = dot_fp8_bf16_k16(acc, w, a0, a1);
         }
     }
-    acc                      = apply_fp8_row_scale_256(acc, scales[row]);
-    const __nv_bfloat16 u_bf = common::bf16_rn(common::silu(acc * 0.25f));
+    const __nv_bfloat16 u_bf = common::bf16_rn(common::silu(apply_fp8_row_scale_64(acc, dn_sc)));
     out_u[std::int64_t(tok) * kRank + row] = u_bf;
 
     // Fused prepare_bf16_to_fp16 for u[256] with exact per-token L1 error tracking.
@@ -1599,11 +1622,12 @@ __global__ __launch_bounds__(256, 4) void hc_gates_prefill_v100_kernel(
     const int g_tok = tok_offset + tok;
     const int row   = int(threadIdx.x); // 0..255
 
-    const float z_err_bound = 3.5f * z_err_l1[tok];
-    float acc               = down_f32[std::int64_t(tok) * kRank + row] * z_inv[tok];
+    const __nv_bfloat16 dn_sc = dn_scales[row];
+    const float z_err_bound   = 3.5f * z_err_l1[tok];
+    float acc                 = down_f32[std::int64_t(tok) * kRank + row] * z_inv[tok];
     const bool row_fb =
         (z_fb[tok] != 0u) ||
-        (z_err_bound > 0.0f && (!isfinite(z_err_bound) || z_err_bound > 1e-5f * fabsf(acc)));
+        (z_err_bound > 0.0f && down_err_may_flip_bf16_silu(acc, z_err_bound, dn_sc));
     if (__builtin_expect(row_fb, false)) {
         acc            = 0.0f;
         const auto* wr = dn_codes + std::int64_t(row) * kTotal;
@@ -1629,8 +1653,7 @@ __global__ __launch_bounds__(256, 4) void hc_gates_prefill_v100_kernel(
         }
     }
 
-    acc                      = apply_fp8_row_scale_256(acc, dn_scales[row]);
-    const __nv_bfloat16 u_bf = common::bf16_rn(common::silu(acc * 0.25f));
+    const __nv_bfloat16 u_bf = common::bf16_rn(common::silu(apply_fp8_row_scale_64(acc, dn_sc)));
 
     const unsigned u_bits = unsigned(__bfloat16_as_ushort(u_bf)) & 0x7fffu;
     unsigned largest      = u_bits;
@@ -2227,9 +2250,10 @@ __global__ __launch_bounds__(128, 4) void hc_up_hmma_fused_v100_kernel(
                 auto* u_smem1 = reinterpret_cast<__nv_bfloat16*>(&u_s[t][hc_u_col(t, k1)]);
 #pragma unroll 1
                 for (int i = 0; i < 16; ++i) {
-                    const int rr = (i < 8) ? (r0 + i) : (r1 + i - 8);
-                    float v      = force_all ? 0.0f : __ldg(ds + rr);
-                    if (force_all || dn_err_bnd > 1e-5f * fabsf(v)) {
+                    const int rr            = (i < 8) ? (r0 + i) : (r1 + i - 8);
+                    const __nv_bfloat16 dsc = dn_scales[rr];
+                    float v                 = force_all ? 0.0f : __ldg(ds + rr);
+                    if (force_all || down_err_may_flip_bf16_silu(v, dn_err_bnd, dsc)) {
                         const auto* wr = dn_codes + std::int64_t(rr) * kTotal;
                         float acc      = 0.0f;
                         for (int k = 0; k < kTotal; k += 16) {
@@ -2241,7 +2265,7 @@ __global__ __launch_bounds__(128, 4) void hc_up_hmma_fused_v100_kernel(
                         v = acc;
                     }
                     const __nv_bfloat16 ub =
-                        common::bf16_rn(common::silu(apply_fp8_row_scale_64(v, dn_scales[rr])));
+                        common::bf16_rn(common::silu(apply_fp8_row_scale_64(v, dsc)));
                     if (i < 8)
                         u_smem0[i] = ub;
                     else
