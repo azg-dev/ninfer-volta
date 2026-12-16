@@ -499,6 +499,100 @@ int test_rejections(Fixture& f) {
     return failures;
 }
 
+int test_prefill_prod_max_fallback(Fixture& f) {
+    const auto execution = cuda_environment().context.execution_view();
+    int failures         = 0;
+    for (int t : {128, 600, 2600}) {
+        const std::string label = "moe/nvfp4_h2048/prefill-prod-max-fallback/t" + std::to_string(t);
+        std::vector<float> hx(std::size_t(t) * H);
+        std::vector<int> ids(std::size_t(t) * K);
+        std::vector<float> alpha(std::size_t(t) * K);
+        const auto& base_p = f.patterns[0];
+        for (int tok = 0; tok < t; ++tok) {
+            const float x_scale = (tok == 0 || tok == 32)   ? 2048.F
+                                  : (tok == 1 || tok == 33) ? 1e-4F
+                                  : (tok == 3)              ? 0.F
+                                                            : 1.F;
+            for (int c = 0; c < H; ++c) hx[std::size_t(tok) * H + c] = base_p.x[c] * x_scale;
+            for (int j = 0; j < K; ++j) {
+                // Route tok<32 (t=2600) to small_g (bn64) and tok>=32 to g (rs128) so both mix normal + fallback rows.
+                ids[std::size_t(tok) * K + j]   = (tok < 32 && t == 2600) ? (8 + j) : j;
+                alpha[std::size_t(tok) * K + j] = (tok == 2 || tok == 34) ? 1e-35F : base_p.alpha[j];
+            }
+        }
+        round_to_bf16(hx);
+        ops::RoutedSwiGLUProfile p{
+            {H, I, QType::NVFP4, QType::NVFP4, block_layout, block_layout, LinearPolicy::A16Only,
+             LinearPolicy::A16Only},
+            E,
+            K};
+        auto dx     = to_device_bf16(hx);
+        auto dids   = to_device(ids);
+        auto dalpha = to_device(alpha);
+        DeviceBuffer dy(dx.device(), std::size_t(t) * H * sizeof(float));
+        const std::size_t cap = ops::routed_swiglu_workspace_capacity_bytes(
+            p, ExpertSubsetKind::All, DType::FP32, MoeEpilogue::Write, t, t);
+        DeviceBuffer scratch(dx.device(), cap);
+        MemoryArena arena(scratch.span());
+        Tensor tx(dx.span(), DType::BF16, {H, t}), ty(dy.span(), DType::FP32, {H, t});
+        ops::ExpertRoutes routes{Tensor(dids.span(), DType::I32, {K, t}),
+                                 Tensor(dalpha.span(), DType::FP32, {K, t})};
+        ops::CudaSwiGLUExperts experts{
+            {f.gu.bank(false), f.down.bank(false), E, dx.device()}, {}};
+        ops::routed_swiglu(tx, p, experts, routes, {}, MoeEpilogue::Write, ty, arena, execution);
+        cuda_check(cudaStreamSynchronize(execution.stream()), "sync prod_max fallback test");
+        const auto got_all = from_device<float>(dy, std::size_t(t) * H);
+
+        // Verify tokens 0 (overflow >32768), 1 (underflow <0.0625), 2 (tiny coeff s_fb&2),
+        // 3 (exact zero), 4 (small_g normal), and t-1 (rs128/bn normal).
+        for (int tok : {0, 1, 2, 3, 4, 32, 33, 34, t - 1}) {
+            std::vector<double> ref(f.rows.size(), 0.0);
+            const float* x_tok = hx.data() + std::size_t(tok) * H;
+            std::array<double, I> act;
+            for (int j = 0; j < K; ++j) {
+                const int slot        = ids[std::size_t(tok) * K + j] % Slots;
+                const double gu_div   = f.gu.divisors[slot];
+                const double down_div = f.down.divisors[slot];
+                for (int r = 0; r < I; ++r) {
+                    const float* gr = f.gu.row(slot, r);
+                    const float* ur = f.gu.row(slot, r + I);
+                    double g = 0.0, u = 0.0;
+                    for (int c = 0; c < H; ++c) {
+                        g += double(x_tok[c]) * gr[c];
+                        u += double(x_tok[c]) * ur[c];
+                    }
+                    g /= gu_div;
+                    u /= gu_div;
+                    act[r] = (g / (1.0 + std::exp(-g))) * u;
+                }
+                const double a = alpha[std::size_t(tok) * K + j];
+                for (std::size_t ri = 0; ri < f.rows.size(); ++ri) {
+                    const float* dr = f.down.row(slot, f.rows[ri]);
+                    double d        = 0.0;
+                    for (int r = 0; r < I; ++r) d += act[r] * dr[r];
+                    ref[ri] += a * (d / down_div);
+                }
+            }
+            std::vector<double> got_tok;
+            got_tok.reserve(f.rows.size());
+            for (int r : f.rows) got_tok.push_back(double(got_all[std::size_t(tok) * H + r]));
+            if (tok == 3) {
+                for (double v : got_tok) {
+                    if (v != 0.0f) {
+                        std::cerr << label << " tok=3 expected exact 0, got " << v << "\n";
+                        ++failures;
+                        break;
+                    }
+                }
+            } else {
+                failures += verify_reduction(label + "/tok" + std::to_string(tok), got_tok, ref,
+                                             kA16);
+            }
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 void add_nvfp4_h2048_cases(OpSuite& suite) {
@@ -636,12 +730,18 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
          MoeEpilogue::Write, true},
         "validity/sliced/write");
     catalogue.push_back({prefix + "rejections", {{"format", "nvfp4_h2048"}}});
+    catalogue.push_back({prefix + "prefill-prod-max-fallback", {{"format", "nvfp4_h2048"}}});
     suite.add(std::move(catalogue), [cases = std::move(cases)](auto selected) {
         Fixture fixture;
         int failures = 0;
-        for (auto i : selected)
-            failures += i < cases.size() ? run(fixture, cases[i].first, cases[i].second)
-                                         : test_rejections(fixture);
+        for (auto i : selected) {
+            if (i < cases.size())
+                failures += run(fixture, cases[i].first, cases[i].second);
+            else if (i == cases.size())
+                failures += test_rejections(fixture);
+            else
+                failures += test_prefill_prod_max_fallback(fixture);
+        }
         return failures;
     });
 }

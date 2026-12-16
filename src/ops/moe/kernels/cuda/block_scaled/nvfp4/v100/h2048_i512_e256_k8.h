@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/arena.h"
 #include "ops/linear/kernels/volta/prepared.h"
 #include "ops/moe/kernels/cuda/block_scaled/clamped/launch.h"
 #include "ops/moe/kernels/cuda/routing/launch.h"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::ops::detail::moe_cuda::nvfp4_h2048 {
 
@@ -35,7 +37,7 @@ struct Storage {
     float* product_fp32            = nullptr;
     std::uint16_t* product_fp16    = nullptr;
     float* product_scale           = nullptr;
-    std::uint8_t* product_fallback = nullptr;
+    unsigned* product_any_fb       = nullptr;
     int* small_job_experts         = nullptr;
     int* small_job_columns         = nullptr;
     int* small_jobs                = nullptr;
@@ -55,11 +57,17 @@ Storage allocate(Arena& arena, const SwiGLUProfile&, const SwiGLUProfile* shared
     if (shared) {
         s.shared_product = arena.alloc(DType::BF16, {I, tokens}, 256);
         s.shared_output  = arena.alloc(DType::BF16, {H, tokens}, 256);
-        // Shared gate_up and down execute sequentially and share their Volta scratch window.
-        // Allocate both via sub-scopes if Arena supports scope, or max-size backing via Layout.
-        // Here we allocate them sequentially (shared scratch is small: <= 6 MiB at T=2048).
-        s.shared_gate_scratch = allocate_volta_linear(arena, 2 * I, H, tokens);
-        s.shared_down_scratch = allocate_volta_linear(arena, H, I, tokens);
+        // Shared gate_up and down execute sequentially (including on the shared side stream)
+        // and share one disjoint Volta scratch span (saves ~38 MiB at T=4096).
+        const std::size_t shared_bytes = std::max(volta_linear_capacity(2 * I, H, tokens),
+                                                  volta_linear_capacity(H, I, tokens));
+        const MemorySpan shared_span   = arena.alloc_bytes(shared_bytes, 256);
+        if constexpr (std::is_same_v<Arena, MemoryArena>) {
+            MemoryArena gate_arena(shared_span);
+            s.shared_gate_scratch = allocate_volta_linear(gate_arena, 2 * I, H, tokens);
+            MemoryArena down_arena(shared_span);
+            s.shared_down_scratch = allocate_volta_linear(down_arena, H, I, tokens);
+        }
     }
 
     if (subset == ExpertSubsetKind::None) return s;
@@ -91,12 +99,15 @@ Storage allocate(Arena& arena, const SwiGLUProfile&, const SwiGLUProfile* shared
     s.x_scale    = static_cast<float*>(arena.alloc(DType::FP32, {tokens}, 256).data);
     s.x_fallback = static_cast<std::uint8_t*>(arena.alloc_bytes(std::size_t(tokens), 256).data);
 
-    s.product_fp32 = static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}, 256).data);
+    if (tokens <= kDecodeGrouped) {
+        s.product_fp32 = static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}, 256).data);
+    }
     s.product_fp16 =
         static_cast<std::uint16_t*>(arena.alloc(DType::FP16, {I, assignments}, 256).data);
     s.product_scale = static_cast<float*>(arena.alloc(DType::FP32, {assignments}, 256).data);
-    s.product_fallback =
-        static_cast<std::uint8_t*>(arena.alloc_bytes(std::size_t(assignments), 256).data);
+    if (tokens > kDecodeGrouped) {
+        s.product_any_fb = reinterpret_cast<unsigned*>(ints(1));
+    }
     if (tokens > 512) {
         s.small_job_experts = ints(E);
         s.small_job_columns = ints(E);
