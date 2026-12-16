@@ -87,6 +87,8 @@ constexpr SparseGqaFallbackTile sparse_gqa_fallback_tile(KvCacheStorage storage)
     case KvCacheStorage::Fp8E4m3fnGroup128Ue8m0:
         return NINFER_TARGET_SPARK ? SparseGqaFallbackTile{32, 4, 3}
                                    : SparseGqaFallbackTile{64, 8, 2};
+    case KvCacheStorage::Int4Group32:
+        break;
     }
     throw std::logic_error("qsa_sparse_gqa: unsupported fallback storage");
 }

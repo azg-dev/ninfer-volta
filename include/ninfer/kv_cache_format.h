@@ -15,6 +15,7 @@ enum class KvCacheVectorFormat : std::uint8_t {
     Int8Group64F16,
     Fp8E4m3fnGroup128Ue8m0,
     Nvfp4Group16Ue4m3,
+    Int4Group32F16,
 };
 
 enum class KvCacheScaleFormat : std::uint8_t { None, Float16, Ue8m0, Ue4m3 };
@@ -50,6 +51,8 @@ struct KvCacheFormatInfo {
         return {8, 128, KvCacheScaleFormat::Ue8m0};
     case KvCacheVectorFormat::Nvfp4Group16Ue4m3:
         return {4, 16, KvCacheScaleFormat::Ue4m3};
+    case KvCacheVectorFormat::Int4Group32F16:
+        return {4, 32, KvCacheScaleFormat::Float16};
     }
     throw std::invalid_argument("unknown KV-cache vector format");
 }
@@ -61,6 +64,7 @@ enum class KvCacheStorage : std::uint8_t {
     Fp8E4m3fnGroup128Ue8m0 = 2,
     Nvfp4Group16           = 3,
     Fp8KeyNvfp4Value       = 4,
+    Int4Group32            = 5,
 };
 
 struct KvCacheProfileInfo {
@@ -82,6 +86,8 @@ struct KvCacheProfileInfo {
         return {F::Nvfp4Group16Ue4m3, F::Nvfp4Group16Ue4m3, "nvfp4"};
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return {F::Fp8E4m3fnGroup128Ue8m0, F::Nvfp4Group16Ue4m3, "k8v4"};
+    case KvCacheStorage::Int4Group32:
+        return {F::Int4Group32F16, F::Int4Group32F16, "int4"};
     }
     throw std::invalid_argument("unknown KV-cache storage profile");
 }
@@ -89,7 +95,7 @@ struct KvCacheProfileInfo {
 [[nodiscard]] constexpr KvCacheStorage kv_cache_storage_from_option(std::string_view option) {
     for (auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                          KvCacheStorage::Fp8E4m3fnGroup128Ue8m0, KvCacheStorage::Nvfp4Group16,
-                         KvCacheStorage::Fp8KeyNvfp4Value})
+                         KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Int4Group32})
         if (option == kv_cache_profile_info(storage).name) return storage;
     throw std::invalid_argument("unknown KV-cache storage option");
 }

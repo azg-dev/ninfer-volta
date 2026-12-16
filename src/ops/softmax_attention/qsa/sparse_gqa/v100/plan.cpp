@@ -18,7 +18,7 @@ std::uint32_t two_head_prefix_limit(KvCacheStorage storage, std::int64_t queries
         return std::uint32_t(std::min<std::int64_t>(kMaxSelectedTokens, queries));
     }
     if (storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
-        storage == KvCacheStorage::Fp8KeyNvfp4Value)
+        storage == KvCacheStorage::Fp8KeyNvfp4Value || storage == KvCacheStorage::Int4Group32)
         return kMaxSelectedTokens;
     const int reuse   = storage == KvCacheStorage::Nvfp4Group16 ? 11 : 12;
     const auto cutoff = (kMaxSelectedTokens + reuse - 1) / reuse;
@@ -216,9 +216,10 @@ SparseGqaPlan select_eight_head_plan(KvCacheStorage storage, int tokens, std::in
                                      bool full_prefix) {
     const auto visible = context_bucket_tokens(bucket);
     const bool prefix  = visible <= kMaxSelectedTokens;
-    const bool native  = storage == KvCacheStorage::BFloat16;
-    const bool fp8     = storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0;
-    const bool union_grid = full_prefix && fp8 && tokens >= 16 && queries >= 512;
+    const bool native = storage == KvCacheStorage::BFloat16;
+    const bool fast_quant =
+        storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 || storage == KvCacheStorage::Int4Group32;
+    const bool union_grid = full_prefix && fast_quant && tokens >= 16 && queries >= 512;
     if (union_grid && !prefix) {
         const auto groups = ((queries + 7) / 8) * heads.kv;
         const int splits  = int(
@@ -392,7 +393,11 @@ SparseGqaPackedWindows sparse_gqa_packed_windows(KvCacheStorage storage, HeadCou
                                                  ContextBucket bucket, bool peeled_run) {
     if (bucket == ContextBucket::K2) return {kSparseGqaSlab};
     if (heads == HeadCounts{16, 2})
-        return {128, 256, storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ? 512 : 0};
+        return {128, 256,
+                (storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
+                 storage == KvCacheStorage::Int4Group32)
+                    ? 512
+                    : 0};
     if (heads.kv == 1) return {kSparseGqaSlab};
     if (storage == KvCacheStorage::BFloat16) {
         return {64, heads.kv == 4 && !peeled_run ? 256 : 128};

@@ -146,6 +146,10 @@ using Int8KvCacheView = QuantizedCausalCacheView<std::int8_t, __half, __half, Wr
 using Int8KvReadView  = Int8KvCacheView<false>;
 
 template <bool Writable>
+using Int4KvCacheView = QuantizedCausalCacheView<std::uint8_t, __half, __half, Writable>;
+using Int4KvReadView  = Int4KvCacheView<false>;
+
+template <bool Writable>
 using Nvfp4KvCacheView =
     QuantizedCausalCacheView<std::uint8_t, std::uint8_t, std::uint8_t, Writable>;
 using Nvfp4KvReadView = Nvfp4KvCacheView<false>;

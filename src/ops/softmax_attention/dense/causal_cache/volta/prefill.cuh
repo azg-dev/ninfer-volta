@@ -2,6 +2,7 @@
 // Native Volta MMA fragment math adapted from ninfer-all; see third_party/volta/NOTICE.
 #include "core/device.h"
 #include "ops/kv_cache/kernels/hadamard.cuh"
+#include "ops/kv_cache/v100/rht_int4.cuh"
 #include "ops/softmax_attention/kernels/causal/operands.h"
 #include <cmath>
 #include <cstdint>
@@ -79,6 +80,7 @@ __device__ __forceinline__ void hmma(float (&c)[8], unsigned a0, unsigned a1, un
     (void)b1;
 }
 
+template <bool UseRht = false>
 __global__ __launch_bounds__(kThreads, 1) void prefill_kernel(
     CausalAttentionOperands p, const half* __restrict__ keys, const half* __restrict__ values,
     const int* __restrict__ valid_columns, int* __restrict__ exceptional) {
@@ -123,7 +125,11 @@ __global__ __launch_bounds__(kThreads, 1) void prefill_kernel(
 #pragma unroll
         for (int j = 0; j < 8; ++j)
             q[j] = live ? __bfloat162float(p.q[q_index(row, lane + 32 * j)]) : 0.f;
-        kv::normalized_hadamard_d256_inplace(q, lane);
+        if constexpr (UseRht) {
+            kv::rht_d256_forward_inplace(q, lane);
+        } else {
+            kv::normalized_hadamard_d256_inplace(q, lane);
+        }
         bool unsafe = false;
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -488,12 +494,13 @@ __global__ __launch_bounds__(kThreads, 1) void prefill_kernel(
     }
 }
 
+template <bool UseRht = false>
 inline void launch(CausalAttentionOperands p, const half* keys, const half* values,
                    const int* valid_columns, int* exceptional, cudaStream_t stream) {
     static const cudaError_t status = cudaFuncSetAttribute(
-        prefill_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
+        prefill_kernel<UseRht>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
     CUDA_CHECK(status);
-    prefill_kernel<<<dim3((p.width * 6 + kRows - 1) / kRows, 4), kThreads, kSharedBytes, stream>>>(
-        p, keys, values, valid_columns, exceptional);
+    prefill_kernel<UseRht><<<dim3((p.width * 6 + kRows - 1) / kRows, 4), kThreads, kSharedBytes,
+                             stream>>>(p, keys, values, valid_columns, exceptional);
 }
 } // namespace ninfer::ops::detail::volta_prefill

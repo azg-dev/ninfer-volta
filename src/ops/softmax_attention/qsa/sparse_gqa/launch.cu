@@ -10,6 +10,12 @@ bool try_launch_sparse_gqa_volta_hmma(SparseGqaArguments, KvCacheStorage, HeadCo
                                       SparseGqaPlan, int, bool, CudaExecutionView);
 bool try_launch_sparse_gqa_volta_hmma(RaggedSparseGqaArguments, KvCacheStorage, HeadCounts,
                                       ContextBucket, SparseGqaPlan, int, bool, CudaExecutionView);
+bool try_launch_sparse_gqa_volta_hmma_i4(SparseGqaArguments, KvCacheStorage, HeadCounts,
+                                         ContextBucket, SparseGqaPlan, int, bool,
+                                         CudaExecutionView);
+bool try_launch_sparse_gqa_volta_hmma_i4(RaggedSparseGqaArguments, KvCacheStorage, HeadCounts,
+                                         ContextBucket, SparseGqaPlan, int, bool,
+                                         CudaExecutionView);
 #endif
 
 namespace {
@@ -66,14 +72,18 @@ void launch_sparse_gqa(const Tensor& query, const Tensor& gate,
         if (token_to_seq) {
             const RaggedSparseGqaArguments ragged{a, i32(*token_to_seq), width};
 #if NINFER_TARGET_V100
-            if (!try_launch_sparse_gqa_volta_hmma(ragged, cache.storage, heads, bucket, plan, width,
+            if (!try_launch_sparse_gqa_volta_hmma_i4(ragged, cache.storage, heads, bucket, plan,
+                                                     width, vector_cache, execution) &&
+                !try_launch_sparse_gqa_volta_hmma(ragged, cache.storage, heads, bucket, plan, width,
                                                   vector_cache, execution))
 #endif
                 launch_sparse_gqa_instance(ragged, cache.storage, heads, bucket, plan, width,
                                            vector_cache, execution);
         } else {
 #if NINFER_TARGET_V100
-            if (!try_launch_sparse_gqa_volta_hmma(a, cache.storage, heads, bucket, plan, width,
+            if (!try_launch_sparse_gqa_volta_hmma_i4(a, cache.storage, heads, bucket, plan, width,
+                                                     vector_cache, execution) &&
+                !try_launch_sparse_gqa_volta_hmma(a, cache.storage, heads, bucket, plan, width,
                                                   vector_cache, execution))
 #endif
                 launch_sparse_gqa_instance(a, cache.storage, heads, bucket, plan, width,

@@ -51,4 +51,6 @@ inline std::size_t volta_flash_workspace_bytes(int heads, int width, int keys,
 
 void volta_flash_attention(const CausalAttentionOperands&, Int8KvReadView, MemoryArena&,
                            int multiprocessor_count, cudaStream_t);
+void volta_flash_i4_attention(const CausalAttentionOperands&, Int4KvReadView, MemoryArena&,
+                              int multiprocessor_count, cudaStream_t);
 } // namespace ninfer::ops::detail

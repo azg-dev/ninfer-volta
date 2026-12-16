@@ -83,6 +83,8 @@ RaggedCausalImplementation ragged_implementation(KvCacheStorage storage) {
                 K8V4KvTiledInstance::kQueryRows,
                 K8V4KvCausalPlan::kTokenTile,
                 true};
+    case KvCacheStorage::Int4Group32:
+        break;
     }
     throw std::invalid_argument("causal_softmax_attention: unsupported storage");
 }
@@ -320,6 +322,22 @@ std::size_t causal_softmax_attention_ragged_workspace_capacity_bytes(
     (void)common::operand::ragged_envelope(min_tokens, max_tokens, min_segments, max_segments, op);
     if (sm_count <= 0) throw std::invalid_argument("causal_softmax_attention: invalid SM count");
 
+#if NINFER_TARGET_V100
+    if (storage == KvCacheStorage::Int4Group32) {
+        std::size_t maximum = 0;
+        buckets.for_each([&](ContextBucket bucket) {
+            const int visible = context_bucket_tokens(bucket);
+            const int hi      = std::min(max_tokens, visible);
+            if (hi >= 1) {
+                maximum = std::max(maximum, causal_softmax_attention_workspace_capacity_bytes(
+                                                geometry, storage, ContextBucketRange{bucket}, 1, 1,
+                                                hi, sm_count));
+            }
+        });
+        return maximum;
+    }
+#endif
+
     const auto impl = ragged_implementation(storage);
     const RaggedEnvelope multi{
         min_tokens, max_tokens, std::max(2, min_segments),
@@ -419,6 +437,24 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                                  cache, bucket, workspace, out, execution);
         return;
     }
+#if NINFER_TARGET_V100
+    if (cache.storage == KvCacheStorage::Int4Group32) {
+        detail::validate_causal_batch_cache(cache, geometry.kv_heads, op, device);
+        for (int s = 0; s < segments; ++s) {
+            const int begin = ragged.segment_begin(s), len = ragged.segment_length(s);
+            if (len > visible)
+                throw std::invalid_argument(
+                    "causal_softmax_attention: context bucket is shorter than a segment");
+            auto result = out.slice(2, begin, len);
+            check_dense_scratch(len);
+            causal_softmax_attention(q.slice(2, begin, len), k.slice(2, begin, len),
+                                     v.slice(2, begin, len), positions.slice(0, begin, len),
+                                     Tensor{}, kv_table_rows.slice(0, s, 1), geometry, scale, cache,
+                                     bucket, workspace, result, execution);
+        }
+        return;
+    }
+#endif
     detail::validate_causal_batch_cache(cache, geometry.kv_heads, op, device);
 
     const auto impl           = ragged_implementation(cache.storage);

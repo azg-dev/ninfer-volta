@@ -147,3 +147,7 @@ ninfer_add_op_bench(ninfer_short_conv_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/short_conv_bench.cu")
 ninfer_add_op_bench(ninfer_markov_head_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/markov_head_bench.cu")
+if(NINFER_TARGET STREQUAL "v100")
+  ninfer_add_op_bench(ninfer_int4_v100_bench
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/int4_v100_bench.cu")
+endif()

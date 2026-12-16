@@ -18,7 +18,11 @@ void validate_profile(KvCacheStorage storage, int query_heads, int kv_heads, int
     v.require(
         storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Fp8E4m3fnGroup128Ue8m0 ||
             storage == KvCacheStorage::Int8Group64 || storage == KvCacheStorage::Nvfp4Group16 ||
-            storage == KvCacheStorage::Fp8KeyNvfp4Value,
+            storage == KvCacheStorage::Fp8KeyNvfp4Value
+#if NINFER_TARGET_V100
+            || (storage == KvCacheStorage::Int4Group32 && query_heads == 16 && kv_heads == 2)
+#endif
+        ,
         "cache storage");
     v.require(lo > 0 && hi >= lo && batch >= 1, "T/B interval");
     v.require(sms > 0, "SM count");

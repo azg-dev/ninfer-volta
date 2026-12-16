@@ -4,6 +4,7 @@
 #include "ops/softmax_attention/dense/causal_cache/volta/prefill.cuh"
 #include "ops/kv_cache/kernels/layout.cuh"
 #include "ops/kv_cache/kernels/hadamard.cuh"
+#include "ops/kv_cache/v100/rht_int4.cuh"
 #include "core/device.h"
 #include <algorithm>
 #include <stdexcept>
@@ -430,5 +431,261 @@ void volta_flash_attention(const CausalAttentionOperands& p, Int8KvReadView cach
         execute<CausalD256H24Kv4>(p, cache, scratch, stream);
     else
         execute<CausalD256H16Kv2>(p, cache, scratch, stream);
+}
+
+namespace {
+
+// Fast vectorized gather for RHT+INT4 (Group-32 FP16): 1 warp per key, 128-bit coalesced loads
+// and stores, pure register-only dequant in rotated space (half the bandwidth of gather<INT8>).
+template <int Heads>
+__global__ __launch_bounds__(256) void gather_i4(Int4KvReadView cache, CausalAttentionOperands p,
+                                                 int padded, half* keys, half* values,
+                                                 int* exceptional, const int* last_position) {
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int key  = static_cast<int>(blockIdx.x) * 8 + warp;
+    const int head = static_cast<int>(blockIdx.y);
+    if (key >= padded) return;
+    const auto base = (std::int64_t(key) * Heads + head) * 256;
+    if (key >= p.visible_capacity || key > *last_position) {
+        *reinterpret_cast<uint4*>(keys + base + lane * 8)   = make_uint4(0, 0, 0, 0);
+        *reinterpret_cast<uint4*>(values + base + lane * 8) = make_uint4(0, 0, 0, 0);
+        return;
+    }
+    const int table_row = cache.table_rows ? cache.table_rows[0] : 0;
+    const auto record   = cache.tables[std::int64_t(table_row) * cache.table_stride + (key >> 6)];
+    const int page_off  = key & 63;
+    const auto code_off = kv::Int4G32Layout::code_offset(record, head, 0, page_off);
+    const auto sc_off   = kv::Int4G32Layout::scale_offset(record, head, lane >> 2, page_off);
+
+    const unsigned kw = reinterpret_cast<const unsigned*>(cache.keys + code_off)[lane];
+    const unsigned vw = reinterpret_cast<const unsigned*>(cache.values + code_off)[lane];
+    const half ks     = cache.key_scales[sc_off];
+    const half vs     = cache.value_scales[sc_off];
+    const float ksf   = __half2float(ks);
+    const float vsf   = __half2float(vs);
+    const bool unsafe = !isfinite(ksf) || !isfinite(vsf) || fabsf(ksf) * 7.0f > 65504.f ||
+                        fabsf(vsf) * 7.0f > 65504.f;
+    if (__any_sync(0xffffffffu, unsafe) && lane == 0) atomicExch(exceptional, 1);
+
+    *reinterpret_cast<uint4*>(keys + base + lane * 8) =
+        kv::direct_dequant8_i4(kw, __half2half2(ks));
+    *reinterpret_cast<uint4*>(values + base + lane * 8) =
+        kv::direct_dequant8_i4(vw, __half2half2(vs));
+}
+
+__global__ void prepare_query_rht(CausalAttentionOperands p, const int* valid_columns, float* out,
+                                  int begin, int tokens, int* exceptional) {
+    const int row  = blockIdx.x * 8 + threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    if (row >= tokens * p.query_heads) return;
+    const int valid = valid_columns ? valid_columns[0] : p.width;
+    float values[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+        values[i] =
+            begin + row / p.query_heads < valid
+                ? __bfloat162float(p.q[(std::int64_t(begin) * p.query_heads + row) * 256 + lane +
+                                       32 * i])
+                : 0.f;
+    kv::rht_d256_forward_inplace(values, lane);
+    bool unsafe = false;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        unsafe |= !isfinite(values[i]) || fabsf(values[i]) > 65504.f;
+        out[std::int64_t(row) * 256 + lane + 32 * i] = values[i];
+    }
+    if (__any_sync(0xffffffffu, unsafe) && lane == 0) atomicExch(exceptional, 1);
+}
+
+template <int ValueWidth>
+__global__ void finish_rht(CausalAttentionOperands p, const int* valid_columns, const float* in,
+                           int begin, int tokens) {
+    const int row  = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= tokens * p.query_heads) return;
+    const int valid = valid_columns ? valid_columns[0] : p.width;
+    const auto dst  = (std::int64_t(begin) * p.query_heads + row) * 256;
+    if (begin + row / p.query_heads >= valid) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) p.out[dst + lane + 32 * r] = __float2bfloat16(0.f);
+        return;
+    }
+    float vals[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const int d = lane + 32 * r;
+        const auto src =
+            std::int64_t(row) * ValueWidth + (d % ValueWidth) +
+            std::int64_t(d / ValueWidth) * tokens * p.query_heads * ValueWidth;
+        vals[r] = in[src];
+    }
+    kv::rht_d256_inverse_inplace(vals, lane);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) p.out[dst + lane + 32 * r] = __float2bfloat16_rn(vals[r]);
+}
+
+__global__ void inverse_rht_output_bf16(CausalAttentionOperands p, const int* valid_columns) {
+    const int row  = blockIdx.x * 8 + (threadIdx.x >> 5);
+    const int lane = threadIdx.x & 31;
+    if (row >= p.width * p.query_heads) return;
+    const int valid = valid_columns ? valid_columns[0] : p.width;
+    const auto dst  = std::int64_t(row) * 256;
+    if (row / p.query_heads >= valid) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) p.out[dst + lane + 32 * r] = __float2bfloat16(0.f);
+        return;
+    }
+    float vals[8];
+#pragma unroll
+    for (int r = 0; r < 8; ++r) vals[r] = __bfloat162float(p.out[dst + lane + 32 * r]);
+    kv::rht_d256_inverse_inplace(vals, lane);
+#pragma unroll
+    for (int r = 0; r < 8; ++r) p.out[dst + lane + 32 * r] = __float2bfloat16_rn(vals[r]);
+}
+
+template <int Heads>
+__global__ void range_fallback_i4(CausalAttentionOperands p, Int4KvReadView cache,
+                                  const int* exceptional, int begin, int tokens) {
+    if (!*exceptional) return;
+    const int token = begin + blockIdx.x, head = blockIdx.y, d = threadIdx.x;
+    const int valid = cache.valid_columns ? cache.valid_columns[0] : p.width;
+    if (blockIdx.x >= tokens) return;
+    const auto output = (std::int64_t(token) * p.query_heads + head) * 256 + d;
+    if (token >= valid) {
+        p.out[output] = __float2bfloat16(0.f);
+        return;
+    }
+    __shared__ double buf[256], sums[8], alpha, beta, denominator, maximum;
+    double qv = double(__bfloat162float(p.q[output]));
+    if (kv::rht_sign_is_neg(d)) qv = -qv;
+    buf[d] = qv;
+    __syncthreads();
+#pragma unroll
+    for (int stride = 1; stride < 256; stride *= 2) {
+        const double value = buf[d], peer = buf[d ^ stride];
+        __syncthreads();
+        buf[d] = (d & stride) ? peer - value : value + peer;
+        __syncthreads();
+    }
+    const double q = buf[d] * 0.0625;
+    if (d == 0) {
+        denominator = 0.;
+        maximum     = -INFINITY;
+    }
+    const int table_row = cache.table_rows ? cache.table_rows[0] : 0;
+    const int kv_head   = head / (p.query_heads / Heads);
+    double result       = 0.;
+    for (int key = 0; key <= p.positions[token]; ++key) {
+        const auto record =
+            cache.tables[std::int64_t(table_row) * cache.table_stride + (key >> 6)];
+        const auto code_off = kv::Int4G32Layout::code_offset(record, kv_head, 0, key & 63);
+        const auto sc_off   = kv::Int4G32Layout::scale_offset(record, kv_head, d >> 5, key & 63);
+        const double kv_val = double(kv::extract_i4_code(cache.keys + code_off, d)) *
+                              double(__half2float(cache.key_scales[sc_off]));
+        const double vv_val = double(kv::extract_i4_code(cache.values + code_off, d)) *
+                              double(__half2float(cache.value_scales[sc_off]));
+        double dot = q * kv_val;
+#pragma unroll
+        for (int step = 16; step; step /= 2) dot += __shfl_down_sync(0xffffffffu, dot, step);
+        if (d % 32 == 0) sums[d / 32] = dot;
+        __syncthreads();
+        if (d == 0) {
+            double score = 0.;
+#pragma unroll
+            for (int warp = 0; warp < 8; ++warp) score += sums[warp];
+            score *= double(p.scale);
+            const double next = fmax(maximum, score);
+            alpha             = exp(maximum - next);
+            beta              = exp(score - next);
+            denominator       = denominator * alpha + beta;
+            maximum           = next;
+        }
+        __syncthreads();
+        result = result * alpha + beta * vv_val;
+        __syncthreads();
+    }
+    buf[d] = denominator > 0. ? (result / denominator) : 0.;
+    __syncthreads();
+#pragma unroll
+    for (int stride = 1; stride < 256; stride *= 2) {
+        const double value = buf[d], peer = buf[d ^ stride];
+        __syncthreads();
+        buf[d] = (d & stride) ? peer - value : value + peer;
+        __syncthreads();
+    }
+    double out_val = buf[d] * 0.0625;
+    if (kv::rht_sign_is_neg(d)) out_val = -out_val;
+    p.out[output] = __float2bfloat16_rn(float(out_val));
+}
+
+template <class G>
+void execute_i4(const CausalAttentionOperands& p, Int4KvReadView cache, VoltaFlashScratch s,
+                cudaStream_t stream) {
+    constexpr int kDV = VoltaFlashParams<G>::kDV;
+    const int padded  = round_up_keys(p.visible_capacity);
+    auto* exceptional = static_cast<int*>(s.exceptional.data);
+    CUDA_CHECK(cudaMemsetAsync(exceptional, 0, sizeof(int), stream));
+    prepare_extent<<<1, 256, 0, stream>>>(p, cache.valid_columns,
+                                          static_cast<int*>(s.key_limits.data));
+    gather_i4<G::KVHeads><<<dim3((padded + 7) / 8, G::KVHeads), 256, 0, stream>>>(
+        cache, p, padded, static_cast<half*>(s.key.data), static_cast<half*>(s.value.data),
+        exceptional, static_cast<const int*>(s.key_limits.data));
+    if constexpr (G::QHeads == 24) {
+        if (p.width >= 512) {
+            volta_prefill::launch<true>(p, static_cast<half*>(s.key.data),
+                                        static_cast<half*>(s.value.data), cache.valid_columns,
+                                        exceptional, stream);
+            inverse_rht_output_bf16<<<(p.width * p.query_heads + 7) / 8, 256, 0, stream>>>(
+                p, cache.valid_columns);
+            for (int begin = 0; begin < p.width; begin += kVoltaFlashQBlockTokens) {
+                const int tokens = std::min(kVoltaFlashQBlockTokens, p.width - begin);
+                range_fallback_i4<G::KVHeads><<<dim3(tokens, p.query_heads), 256, 0, stream>>>(
+                    p, cache, exceptional, begin, tokens);
+            }
+            CUDA_CHECK(cudaGetLastError());
+            return;
+        }
+    }
+    for (int begin = 0; begin < p.width; begin += kVoltaFlashQBlockTokens) {
+        const int tokens = std::min(kVoltaFlashQBlockTokens, p.width - begin);
+        const int rows   = (tokens + 63) / 64 * 64;
+        const auto count = std::int64_t(tokens) * p.query_heads * 256;
+        prepare_query_rht<<<(tokens * p.query_heads + 7) / 8, 256, 0, stream>>>(
+            p, cache.valid_columns, static_cast<float*>(s.query.data), begin, tokens, exceptional);
+        prepare_mask<<<rows, 256, 0, stream>>>(
+            p, cache.valid_columns, static_cast<half*>(s.mask.data), begin, tokens, padded,
+            static_cast<int*>(s.key_limits.data), VoltaFlashParams<G>::kNcols1,
+            flash_launch_config<G>().nbatch_fa);
+        CUDA_CHECK(cudaMemsetAsync(s.output.data, 0, count * sizeof(float), stream));
+        for (int part = 0; part < 256 / kDV; ++part) {
+            launch_flash_block<G>(
+                static_cast<float*>(s.query.data), static_cast<half*>(s.key.data),
+                static_cast<half*>(s.value.data) + part * kDV, static_cast<half*>(s.mask.data),
+                static_cast<float*>(s.output.data) +
+                    std::int64_t(part) * tokens * p.query_heads * kDV,
+                static_cast<float2*>(s.meta.data), static_cast<int*>(s.key_limits.data), tokens,
+                padded, padded, p.scale, stream);
+        }
+        finish_rht<kDV><<<(tokens * p.query_heads + 7) / 8, 256, 0, stream>>>(
+            p, cache.valid_columns, static_cast<float*>(s.output.data), begin, tokens);
+        range_fallback_i4<G::KVHeads>
+            <<<dim3(tokens, p.query_heads), 256, 0, stream>>>(p, cache, exceptional, begin, tokens);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+} // namespace
+
+void volta_flash_i4_attention(const CausalAttentionOperands& p, Int4KvReadView cache,
+                              MemoryArena& workspace, int multiprocessor_count,
+                              cudaStream_t stream) {
+    auto scope   = workspace.scope();
+    auto scratch = allocate_volta_flash(workspace, p.query_heads, p.width, p.visible_capacity,
+                                        multiprocessor_count);
+    if (p.query_heads == 24)
+        execute_i4<CausalD256H24Kv4>(p, cache, scratch, stream);
+    else
+        execute_i4<CausalD256H16Kv2>(p, cache, scratch, stream);
 }
 } // namespace ninfer::ops::detail

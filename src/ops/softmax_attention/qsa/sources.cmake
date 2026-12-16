@@ -29,7 +29,9 @@ elseif(NINFER_TARGET STREQUAL "rtx5090")
     "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/rtx5090/split_d.cu")
 elseif(NINFER_TARGET STREQUAL "v100")
   target_sources(ninfer_ops PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/indexer/v100/launch.cu")
+    "${CMAKE_CURRENT_LIST_DIR}/indexer/v100/launch.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/prepare/v100/launch_i4.cu")
   target_sources(ninfer_ops_non_rdc PRIVATE
-    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/v100/volta_hmma_q16.cu")
+    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/v100/volta_hmma_q16.cu"
+    "${CMAKE_CURRENT_LIST_DIR}/sparse_gqa/v100/volta_hmma_q16_i4.cu")
 endif()

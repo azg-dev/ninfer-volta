@@ -2,12 +2,16 @@
 
 #include "core/layout.h"
 #include "core/paged_kv_storage.h"
+#include "core/platform.h"
 #include "ops/common/host/graph_profile.h"
 #include "ops/common/host/operands.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/launch.h"
 #include "ops/softmax_attention/dense/causal_cache/bf16/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/fp8/launch.h"
 #include "ops/softmax_attention/dense/causal_cache/fp8/plan.h"
+#if NINFER_TARGET_V100
+#    include "ops/softmax_attention/dense/causal_cache/int4/v100/launch.h"
+#endif
 #include "ops/softmax_attention/dense/causal_cache/int8/launch.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/plan.h"
 #include "ops/softmax_attention/dense/causal_cache/internal.h"
@@ -246,6 +250,14 @@ CausalSlicePlan causal_slice_plan(AttentionHeadGeometry g, KvCacheStorage storag
         return quantized_slice_plan(
             select_k8v4_kv_causal_plan(g.query_heads, width, rows, bucket, sms), g.kv_heads, append,
             true, select_k8v4_kv_write);
+    case KvCacheStorage::Int4Group32:
+#if NINFER_TARGET_V100
+        return quantized_slice_plan(
+            select_int4_kv_causal_plan(g.query_heads, width, rows, bucket, sms), g.kv_heads, append,
+            false, select_int4_kv_write);
+#else
+        break;
+#endif
     }
     throw std::invalid_argument("causal_softmax_attention: unsupported KV cache storage");
 }
@@ -323,6 +335,12 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
             return detail::nvfp4_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
                                                     multiprocessor_count);
 
+#if NINFER_TARGET_V100
+        if (cache_storage == KvCacheStorage::Int4Group32)
+            return detail::int4_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
+                                                   multiprocessor_count);
+#endif
+
         return detail::k8v4_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
                                                multiprocessor_count);
     };
@@ -392,6 +410,14 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
             return;
         }
 
+#if NINFER_TARGET_V100
+        if (cache.storage == KvCacheStorage::Int4Group32) {
+            detail::int4_kv_append_attention(q, k, v, positions, valid_columns, kv_table_rows,
+                                             scale, cache, bucket, workspace, out, execution);
+            return;
+        }
+#endif
+
         detail::k8v4_kv_append_attention(q, k, v, positions, valid_columns, kv_table_rows, scale,
                                          cache, bucket, workspace, out, execution);
     };
@@ -443,6 +469,14 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
                                           execution);
         return;
     }
+
+#if NINFER_TARGET_V100
+    if (cache.storage == KvCacheStorage::Int4Group32) {
+        detail::int4_kv_cached_attention(q, positions, scale, cache, bucket, workspace, out,
+                                         execution);
+        return;
+    }
+#endif
 
     detail::k8v4_kv_cached_attention(q, positions, scale, cache, bucket, workspace, out, execution);
 }

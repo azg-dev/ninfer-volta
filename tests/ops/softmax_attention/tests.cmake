@@ -18,3 +18,9 @@ ninfer_add_op_test(ninfer_softmax_attention_test
 include("${CMAKE_CURRENT_LIST_DIR}/qsa/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/kpool_mla/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/relative/tests.cmake")
+
+if(NINFER_TARGET STREQUAL "v100")
+  ninfer_add_op_test(ninfer_int4_v100_test
+    SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_int4_v100.cpp"
+    LIBRARIES ninfer_ops)
+endif()

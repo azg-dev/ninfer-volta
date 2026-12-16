@@ -16,6 +16,9 @@ inline constexpr int kInt8Groups = kHeadDim / kInt8Group;
 inline constexpr int kNvfp4Group =
     kv_cache_format_info(KvCacheVectorFormat::Nvfp4Group16Ue4m3).group_size;
 inline constexpr int kNvfp4Groups = kHeadDim / kNvfp4Group;
+inline constexpr int kInt4Group =
+    kv_cache_format_info(KvCacheVectorFormat::Int4Group32F16).group_size;
+inline constexpr int kInt4Groups = kHeadDim / kInt4Group;
 
 static_assert(kPagedKVPageSize == (1 << kPageShift));
 
@@ -145,5 +148,6 @@ struct QuantizedRowLayout {
 using Int8G64Layout  = QuantizedRowLayout<256, 4>;
 using Fp8G128Layout  = QuantizedRowLayout<256, 2, 1, 1>;
 using Nvfp4G16Layout = QuantizedRowLayout<128, 16, 2, 1>;
+using Int4G32Layout  = QuantizedRowLayout<128, 8, 2, 2>;
 
 } // namespace ninfer::ops::detail::kv

@@ -3,6 +3,7 @@
 #include "ops/common/numeric/math.h"
 #include "ops/kv_cache/kernels/write/bf16.cuh"
 #include "ops/kv_cache/kernels/write/fp8.cuh"
+#include "ops/kv_cache/kernels/write/int4.cuh"
 #include "ops/kv_cache/kernels/write/int8.cuh"
 #include "ops/kv_cache/kernels/write/k8v4.cuh"
 #include "ops/kv_cache/kernels/write/nvfp4.cuh"
@@ -60,6 +61,11 @@ void launch_quantized(const WriteArguments& a, Metadata metadata, cudaStream_t s
                 return write_nvfp4_page_kernel<G, Metadata>;
             else
                 return write_nvfp4_kernel<G, Metadata, Batch>;
+        } else if constexpr (Storage == KvCacheStorage::Int4Group32) {
+            if constexpr (Page)
+                return write_i4_page_kernel<G, Metadata>;
+            else
+                return write_i4_kernel<G, Metadata, Batch>;
         } else {
             static_assert(Storage == KvCacheStorage::Fp8KeyNvfp4Value);
             if constexpr (Page)
@@ -70,8 +76,9 @@ void launch_quantized(const WriteArguments& a, Metadata metadata, cudaStream_t s
     }();
     using Code =
         std::conditional_t<Storage == KvCacheStorage::Int8Group64, std::int8_t, std::uint8_t>;
-    using KeyScale =
-        std::conditional_t<Storage == KvCacheStorage::Int8Group64, __half, std::uint8_t>;
+    using KeyScale = std::conditional_t<Storage == KvCacheStorage::Int8Group64 ||
+                                            Storage == KvCacheStorage::Int4Group32,
+                                        __half, std::uint8_t>;
     using ValueScale = KeyScale;
     const dim3 grid =
         Page ? dim3(common::div_up(a.width + 7, 8), G::KVHeads)
@@ -151,6 +158,8 @@ void storage_dispatch(KvCacheStorage storage, PagedWriteInstance instance, const
         return launch_instance<KvCacheStorage::Nvfp4Group16, G>(instance, a, metadata, stream);
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return launch_instance<KvCacheStorage::Fp8KeyNvfp4Value, G>(instance, a, metadata, stream);
+    case KvCacheStorage::Int4Group32:
+        return launch_instance<KvCacheStorage::Int4Group32, G>(instance, a, metadata, stream);
     }
     throw std::logic_error("KV write: unsupported storage");
 }

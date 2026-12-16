@@ -1,5 +1,9 @@
 #include "ninfer/ops/qsa.h"
+#include "core/platform.h"
 #include "ops/softmax_attention/qsa/prepare/launch.h"
+#if NINFER_TARGET_V100
+#include "ops/softmax_attention/qsa/prepare/v100/launch_i4.h"
+#endif
 #include "ops/softmax_attention/qsa/validation.h"
 
 #include "ops/softmax_attention/qsa/geometry.h"
@@ -63,6 +67,13 @@ void validate_kv(const detail::qsa::ViewValidation& v, const QsaKvProjectionView
 
     const auto& main = cache.main;
     v.require(main.head_dim == 256 && main.num_kv_heads == kv_heads, "cache geometry");
+    if (main.storage == KvCacheStorage::Int4Group32) {
+#if NINFER_TARGET_V100
+        v.require(kv_heads == 2, "int4 QSA KV heads");
+#else
+        v.require(false, "int4 QSA unsupported on target");
+#endif
+    }
     const auto layout        = paged_kv_storage_layout(main.storage, 256);
     const auto vector_planes = [&](const PagedPlaneView& data, const PagedPlaneView& scale,
                                    const PagedKVVectorLayout& schema) {
@@ -153,6 +164,13 @@ void qsa_prepare(const QsaProjectionView& p, const QsaPrepareParameters& paramet
     validate_kv(v, {p.key, p.value, p.index_key}, parameters.kv, batch, rope_positions, before,
                 cache, records);
     validate_queries(v, p, parameters, batch, rope_positions, before, records, query, index_query);
+#if NINFER_TARGET_V100
+    if (cache.main.storage == KvCacheStorage::Int4Group32) {
+        detail::qsa::launch_prepare_i4(p, parameters, batch, rope_positions, before, cache, records,
+                                       query, index_query, execution);
+        return;
+    }
+#endif
     detail::qsa::launch_prepare(p, parameters, batch, rope_positions, before, cache, records, query,
                                 index_query, execution);
 }
@@ -163,6 +181,13 @@ void qsa_prepare_kv(const QsaKvProjectionView& p, const QsaKvPrepareParameters& 
                     QsaRawRecordWriteView records, CudaExecutionView execution) {
     const detail::qsa::ViewValidation v{"qsa_prepare_kv", execution.device()};
     validate_kv(v, p, parameters, batch, rope_positions, before, cache, records);
+#if NINFER_TARGET_V100
+    if (cache.main.storage == KvCacheStorage::Int4Group32) {
+        detail::qsa::launch_prepare_kv_i4(p, parameters, batch, rope_positions, before, cache,
+                                          records, execution);
+        return;
+    }
+#endif
     detail::qsa::launch_prepare_kv(p, parameters, batch, rope_positions, before, cache, records,
                                    execution);
 }
@@ -181,6 +206,13 @@ void qsa_prepare_update(const QsaProjectionView& p, const QsaPrepareParameters& 
     if (live_rows.data)
         for (const Tensor* out : {&query, &index_query})
             v.require(!v.overlap(*out, live_rows), "output/live rows overlap");
+#if NINFER_TARGET_V100
+    if (cache.main.storage == KvCacheStorage::Int4Group32) {
+        detail::qsa::launch_prepare_i4(p, parameters, batch, rope, before, cache, {}, query,
+                                       index_query, execution, &after, live_rows);
+        return;
+    }
+#endif
     detail::qsa::launch_prepare(p, parameters, batch, rope, before, cache, {}, query, index_query,
                                 execution, &after, live_rows);
 }
@@ -193,6 +225,13 @@ void qsa_prepare_kv_update(const QsaKvProjectionView& p, const QsaKvPrepareParam
     const detail::qsa::ViewValidation v{"qsa_prepare_kv_update", execution.device()};
     if (live_rows.data) v.metadata(live_rows, p.key.ne[3], "live rows");
     validate_kv(v, p, parameters, batch, rope, before, cache, {}, nullptr, &after);
+#if NINFER_TARGET_V100
+    if (cache.main.storage == KvCacheStorage::Int4Group32) {
+        detail::qsa::launch_prepare_kv_i4(p, parameters, batch, rope, before, cache, {}, execution,
+                                          &after, live_rows);
+        return;
+    }
+#endif
     detail::qsa::launch_prepare_kv(p, parameters, batch, rope, before, cache, {}, execution, &after,
                                    live_rows);
 }
@@ -237,6 +276,13 @@ void qsa_prepare_update(const QsaProjectionView& p, const QsaPrepareParameters& 
                     after, workspace);
     validate_queries(v, p, parameters, packed_metadata(batch), rope, before, {}, query, index_query,
                      &batch.ragged, &after);
+#if NINFER_TARGET_V100
+    if (cache.main.storage == KvCacheStorage::Int4Group32) {
+        detail::qsa::launch_prepare_update_i4(p, parameters, batch, rope, before, cache, after,
+                                              query, index_query, execution);
+        return;
+    }
+#endif
     detail::qsa::launch_prepare_update(p, parameters, batch, rope, before, cache, after, query,
                                        index_query, execution);
 }
@@ -248,6 +294,13 @@ void qsa_prepare_kv_update(const QsaKvProjectionView& p, const QsaKvPrepareParam
                            CudaExecutionView execution) {
     const detail::qsa::ViewValidation v{"qsa_prepare_kv_update", execution.device()};
     validate_update(v, p, parameters, batch, rope, before, cache, after, workspace);
+#if NINFER_TARGET_V100
+    if (cache.main.storage == KvCacheStorage::Int4Group32) {
+        detail::qsa::launch_prepare_kv_update_i4(p, parameters, batch, rope, before, cache, after,
+                                                 execution);
+        return;
+    }
+#endif
     detail::qsa::launch_prepare_kv_update(p, parameters, batch, rope, before, cache, after,
                                           execution);
 }

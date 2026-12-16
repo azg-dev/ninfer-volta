@@ -76,6 +76,7 @@ struct PagedKVStorageLayout {
         data = DType::FP8_E4M3FN;
         break;
     case KvCacheVectorFormat::Nvfp4Group16Ue4m3:
+    case KvCacheVectorFormat::Int4Group32F16:
         data = DType::U8;
         break;
     default:

@@ -23,7 +23,7 @@ constexpr FieldSpec kFields[] = {
      Scope::Common},
     {Field::MaxContext, "engine.max_context", "--max-context", "", "N",
      "Per-request context limit (8192; perplexity defaults to its scoring window).", Scope::Common},
-    {Field::KvDtype, "engine.kv_dtype", "--kv-dtype", "", "bf16|int8|fp8|nvfp4|k8v4",
+    {Field::KvDtype, "engine.kv_dtype", "--kv-dtype", "", "bf16|int8|fp8|nvfp4|k8v4|int4",
      "KV representation.", Scope::Common},
     {Field::SwaKvDtype, "engine.swa_kv_dtype", "--swa-kv-dtype", "", "bf16|fp8",
      "Sliding-window attention KV representation (bf16).", Scope::Common},
@@ -394,7 +394,7 @@ FieldValue parse_field_value(Field field, const RawValue& value, bool command_li
     case Field::FrequencyPenalty:
         return real(value, command_line, -2, 2);
     case Field::KvDtype:
-        return enumeration(value, {"bf16", "int8", "fp8", "nvfp4", "k8v4"});
+        return enumeration(value, {"bf16", "int8", "fp8", "nvfp4", "k8v4", "int4"});
     case Field::SwaKvDtype:
         return enumeration(value, {"bf16", "fp8"});
     case Field::LinearStateDtype:
