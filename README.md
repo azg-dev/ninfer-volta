@@ -243,10 +243,11 @@ See [examples/configs/v100-inkling2-mini.toml](examples/configs/v100-inkling2-mi
 ## Requirements
 
 - **GPU**: NVIDIA Tesla V100 32 GB (`sm_70`)
-- **Host RAM**: ~24–32 GiB recommended when using an 8.59 GiB host prefix cache + host-mapped DFlash2 gather weights (~11.18 GiB peak RSS in 232K testing)
-- **Toolchain**: Linux x86_64, CMake 3.28+, Ninja, C++20 compiler (GCC 13 tested), **CUDA 12.8 or 12.9** (CUDA 13 drops `sm_70`)
-- **System libraries**: `libcurl`, `liburing`, `hwloc`, `libjpeg`, FFmpeg (see [build-system guide](docs/maintainer/build-system.md))
-- **Kernel / container notes**: upstream uses `io_uring`, which requires `kernel.io_uring_disabled=0`, unlimited `memlock`, and `io_uring` allowed in your container seccomp profile if running under Podman/Docker
+- **NVIDIA Driver**: **CUDA 12.8+ Linux driver (`>= 570.xx`, e.g. R570–R580; tested on `580.178.04`)** — required at runtime because `Core` uses `cudaMemcpyBatchAsync` (introduced in CUDA 12.8; older CUDA 12.x drivers `<= 565.xx` will fail, and R580 is the final driver series with Volta `sm_70` support)
+- **Host RAM**: ~24–32 GiB recommended (Qwen4 Host RAM PLE uses ~10.7 GiB; Qwen3.8 232K with 8.59 GiB host prefix cache peaks at ~11.18 GiB RSS)
+- **Toolchain**: Linux x86_64, CMake 3.28+, Ninja, C++20 compiler (GCC 13 tested), **CUDA Toolkit 12.8 or 12.9** (enforced by `cmake/NinferPlatform.cmake`: `Core` requires CUDA 12.8 APIs and CUDA 13.0+ drops `sm_70` compilation)
+- **System libraries**: `libcurl >= 7.85`, `liburing >= 2.5`, `hwloc >= 2.5`, `libjpeg`, FFmpeg (see [build-system guide](docs/maintainer/build-system.md))
+- **Linux kernel / container notes**: **Linux kernel 5.1+ (`5.x` / `6.x`, tested on `6.12`)** required for `io_uring` (`io_uring_register_files`, `io_uring_register_buffers`, `IORING_OP_READ_FIXED`; `4.x` kernels are unsupported), with `kernel.io_uring_disabled=0`, unlimited `memlock`, and `io_uring` allowed in your container seccomp profile under Podman/Docker
 
 ## Build
 
