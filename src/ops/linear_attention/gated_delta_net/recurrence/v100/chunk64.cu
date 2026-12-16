@@ -409,7 +409,6 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
         ok_k = ok_k && (bad_k == 0u);
     }
 
-    float mnq_n = kMinInitVal, mnk_n = kMinInitVal;
     unsigned bq_n = 0u, bk_n = 0u;
 
 #pragma unroll 1
@@ -452,8 +451,6 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
                 qf[i] *= pq;
                 kf[i] *= pk;
                 const float aq = fabsf(qf[i]), ak = fabsf(kf[i]);
-                if (aq > 0.f) mnq_n = fminf(mnq_n, aq);
-                if (ak > 0.f) mnk_n = fminf(mnk_n, ak);
                 if (!isfinite(qf[i]) || aq > 128.f) bq_n = 1u;
                 if (!isfinite(kf[i]) || ak > 128.f) bk_n = 1u;
             }
@@ -479,38 +476,18 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
     if constexpr (Normalize) {
 #pragma unroll
         for (int step = 16; step > 0; step >>= 1) {
-            mnq_n = fminf(mnq_n, __shfl_xor_sync(0xffffffffu, mnq_n, step));
-            mnk_n = fminf(mnk_n, __shfl_xor_sync(0xffffffffu, mnk_n, step));
             bq_n |= __shfl_xor_sync(0xffffffffu, bq_n, step);
             bk_n |= __shfl_xor_sync(0xffffffffu, bk_n, step);
         }
         if (lane == 0) {
-            sm.w_min[warp]  = mnq_n;
-            sm.w_flag[warp] = bq_n;
+            sm.w_flag[warp] = bq_n | (bk_n << 1);
         }
         __syncthreads();
-        float min_qn    = kMinInitVal;
-        unsigned bad_qn = 0u;
+        unsigned bad_qkn = 0u;
 #pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            min_qn = fminf(min_qn, sm.w_min[w]);
-            bad_qn |= sm.w_flag[w];
-        }
-        __syncthreads();
-        if (lane == 0) {
-            sm.w_min[warp]  = mnk_n;
-            sm.w_flag[warp] = bk_n;
-        }
-        __syncthreads();
-        float min_kn    = kMinInitVal;
-        unsigned bad_kn = 0u;
-#pragma unroll
-        for (int w = 0; w < 8; ++w) {
-            min_kn = fminf(min_kn, sm.w_min[w]);
-            bad_kn |= sm.w_flag[w];
-        }
-        ok_q = (bad_qn == 0u) && (min_qn >= kMinInitVal || (min_qn * sc_q) >= kMinSafeScaledFp16);
-        ok_k = (bad_kn == 0u) && (min_kn >= kMinInitVal || (min_kn * sc_k) >= kMinSafeScaledFp16);
+        for (int w = 0; w < 8; ++w) bad_qkn |= sm.w_flag[w];
+        ok_q = (bad_qkn & 1u) == 0u;
+        ok_k = (bad_qkn & 2u) == 0u;
         if (!ok_q && tid < kChunkSize64) sm.q_mant[tid] = 1.0f;
         if (!ok_k && tid < kChunkSize64) sm.k_mant[tid] = 1.0f;
     }
@@ -641,6 +618,8 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
                     : 0u;
             const unsigned beta_ext =
                 __any_sync(0xffffffffu, fabsf(b0_f) > 64.0f || fabsf(b1_f) > 64.0f ||
+                                            (b0_f != 0.0f && fabsf(b0_f) < 1.0e-10f) ||
+                                            (b1_f != 0.0f && fabsf(b1_f) < 1.0e-10f) ||
                                             !isfinite(b0_f) || !isfinite(b1_f))
                     ? 1u
                     : 0u;
@@ -670,7 +649,9 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
             const double g_span = g_max - g_min;
             if (lane == 0) {
                 hs.fp32_mask    = 0u;
-                hs.g_extreme    = g_ext;
+                const unsigned strict_sub =
+                    (!Normalize || beta_ext != 0u || g_max > 0.0) ? 2u : 0u;
+                hs.g_extreme    = g_ext | strict_sub;
                 hs.mqk_max_bits = 0u;
                 unsigned sfl    = 0u;
                 if (g_ext != 0u || !isfinite(g_span) || g_max > 80.0 ||
@@ -725,8 +706,9 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
         __syncthreads();
 
         // 3a. Build L and emit packed half2 mqk_h across all 8 warps.
-        const bool g_ext_blk = hs.g_extreme != 0u;
-        const auto decay_rc  = [&](int r_abs, int c_abs) -> float {
+        const bool g_ext_blk  = (hs.g_extreme & 1u) != 0u;
+        const bool strict_sub = (hs.g_extreme & 2u) != 0u;
+        const auto decay_rc   = [&](int r_abs, int c_abs) -> float {
             if (r_abs < c_abs) return 0.f;
             if (r_abs == c_abs) return 1.0f;
             if (__builtin_expect(!g_ext_blk, true)) {
@@ -742,9 +724,10 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
             const int rb = block_row(blk);
             const int cb = block_col(blk);
             float mv0[4], mv1[4];
-            float bmax   = 0.f;
-            float bmin   = kMinInitVal;
-            unsigned bad = 0u;
+            float bmax       = 0.f;
+            float bmin       = kMinInitVal;
+            unsigned bad_inf = 0u;
+            unsigned bad_sub = 0u;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int idx2  = i * 32 + lane;
@@ -773,31 +756,44 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
                 const float a0   = fabsf(m0);
                 const float a1   = fabsf(m1);
                 bmax             = fmaxf(bmax, fmaxf(a0, a1));
-                if (a0 > 0.f) bmin = fminf(bmin, a0);
-                if (a1 > 0.f) bmin = fminf(bmin, a1);
-                if (!isfinite(m0) || !isfinite(m1) || !isfinite(l0) || !isfinite(l1) ||
-                    (r_abs > c_ab0 && br != 0.f && k0_v != 0.f && d0 != 0.f &&
+                if constexpr (!Normalize) {
+                    if (a0 > 0.f) bmin = fminf(bmin, a0);
+                    if (a1 > 0.f) bmin = fminf(bmin, a1);
+                }
+                if (!isfinite(m0) || !isfinite(m1) || !isfinite(l0) || !isfinite(l1)) {
+                    bad_inf = 1u;
+                }
+                if ((r_abs > c_ab0 && br != 0.f && k0_v != 0.f && d0 != 0.f &&
                      (__float_as_uint(l0) & 0x7f800000u) == 0u) ||
                     (r_abs > c_ab1 && br != 0.f && k1_v != 0.f && d1 != 0.f &&
                      (__float_as_uint(l1) & 0x7f800000u) == 0u)) {
-                    bad = 1u;
+                    bad_sub = 1u;
                 }
             }
 #pragma unroll
             for (int step = 16; step > 0; step >>= 1) {
                 bmax = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, step));
-                bmin = fminf(bmin, __shfl_xor_sync(0xffffffffu, bmin, step));
-                bad |= __shfl_xor_sync(0xffffffffu, bad, step);
+                if constexpr (!Normalize) {
+                    bmin = fminf(bmin, __shfl_xor_sync(0xffffffffu, bmin, step));
+                }
+                bad_inf |= __shfl_xor_sync(0xffffffffu, bad_inf, step);
+                bad_sub |= __shfl_xor_sync(0xffffffffu, bad_sub, step);
             }
+            const unsigned bad = bad_inf | (strict_sub ? bad_sub : 0u);
             float sc, inv;
             bool ok = false;
-            pow2_norm_spread(bmax, bmin, sc, inv, ok);
+            if constexpr (Normalize) {
+                pow2_norm(bmax, sc, inv, ok);
+            } else {
+                pow2_norm_spread(bmax, bmin, sc, inv, ok);
+            }
             ok = ok && (bad == 0u);
             if (lane == 0) {
                 control->mqk_blk_inv[blk] = (bmax == 0.f && bad == 0u) ? 0.f : inv;
                 if (isfinite(bmax)) atomicMax(&hs.mqk_max_bits, __float_as_uint(bmax));
                 if (!ok) atomicOr(&hs.fp32_mask, 1u << blk);
                 if (bad != 0u) atomicOr(&hs.seq_flags, 4u);
+                else if (bad_sub != 0u) atomicOr(&hs.seq_flags, 8u);
             }
             if (bmax == 0.f && bad == 0u) {
                 // Zero block: skipped via mqk_blk_inv == 0.f.
@@ -902,10 +898,16 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
             const float b0 = hs.beta[cb * 16 + c0];
             const float b1 = hs.beta[cb * 16 + c0 + 1];
             float sv0[4], sv1[4];
-            float bmax    = 0.f;
-            float bmin    = kMinInitVal;
-            float max_rl1 = 0.f;
-            unsigned bad  = 0u;
+            float bmax       = 0.f;
+            float bmin       = kMinInitVal;
+            float max_rl1    = 0.f;
+            unsigned bad_inf = 0u;
+            unsigned bad_sub = 0u;
+            if constexpr (Normalize) {
+                const float ab0 = fabsf(b0), ab1 = fabsf(b1);
+                if (ab0 > 0.f) bmin = fminf(bmin, ab0);
+                if (ab1 > 0.f) bmin = fminf(bmin, ab1);
+            }
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int idx2 = i * 32 + lane;
@@ -918,12 +920,14 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
                 const float a0 = fabsf(s0);
                 const float a1 = fabsf(s1);
                 bmax           = fmaxf(bmax, fmaxf(a0, a1));
-                if (a0 > 0.f) bmin = fminf(bmin, a0);
-                if (a1 > 0.f) bmin = fminf(bmin, a1);
-                if (!isfinite(s0) || !isfinite(s1) ||
-                    (t0 != 0.f && b0 != 0.f && (__float_as_uint(s0) & 0x7f800000u) == 0u) ||
+                if constexpr (!Normalize) {
+                    if (a0 > 0.f) bmin = fminf(bmin, a0);
+                    if (a1 > 0.f) bmin = fminf(bmin, a1);
+                }
+                if (!isfinite(s0) || !isfinite(s1)) bad_inf = 1u;
+                if ((t0 != 0.f && b0 != 0.f && (__float_as_uint(s0) & 0x7f800000u) == 0u) ||
                     (t1 != 0.f && b1 != 0.f && (__float_as_uint(s1) & 0x7f800000u) == 0u)) {
-                    bad = 1u;
+                    bad_sub = 1u;
                 }
                 float rl1 = a0 + a1;
 #pragma unroll
@@ -935,8 +939,10 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
                 bmax    = fmaxf(bmax, __shfl_xor_sync(0xffffffffu, bmax, step));
                 bmin    = fminf(bmin, __shfl_xor_sync(0xffffffffu, bmin, step));
                 max_rl1 = fmaxf(max_rl1, __shfl_xor_sync(0xffffffffu, max_rl1, step));
-                bad |= __shfl_xor_sync(0xffffffffu, bad, step);
+                bad_inf |= __shfl_xor_sync(0xffffffffu, bad_inf, step);
+                bad_sub |= __shfl_xor_sync(0xffffffffu, bad_sub, step);
             }
+            const unsigned bad = bad_inf | (strict_sub ? bad_sub : 0u);
             float sc, inv;
             bool ok = false;
             pow2_norm_spread(bmax, bmin, sc, inv, ok);
@@ -945,6 +951,7 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
                 control->solve_blk_inv[blk] = (bmax == 0.f && bad == 0u) ? 0.f : inv;
                 if (!ok) atomicOr(&hs.fp32_mask, 1u << blk);
                 if (bad != 0u) atomicOr(&hs.seq_flags, 4u);
+                else if (bad_sub != 0u) atomicOr(&hs.seq_flags, 8u);
             }
             if (bmax == 0.f && bad == 0u) {
                 // Zero block: skipped via solve_blk_inv == 0.f.
@@ -1336,14 +1343,18 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
             for (int i = 0; i < 8; ++i) {
                 const float av = fabsf(state[mi][i]);
                 ms             = fmaxf(ms, av);
-                if (av > 0.f) mns = fminf(mns, av);
+                if constexpr (!Normalize) {
+                    if (av > 0.f) mns = fminf(mns, av);
+                }
                 if (!isfinite(state[mi][i])) sbd = 1u;
             }
         }
 #pragma unroll
         for (int step = 16; step > 0; step >>= 1) {
             ms  = fmaxf(ms, __shfl_xor_sync(0xffffffffu, ms, step));
-            mns = fminf(mns, __shfl_xor_sync(0xffffffffu, mns, step));
+            if constexpr (!Normalize) {
+                mns = fminf(mns, __shfl_xor_sync(0xffffffffu, mns, step));
+            }
             sbd |= __shfl_xor_sync(0xffffffffu, sbd, step);
         }
         if (lane == 0) {
@@ -1418,7 +1429,11 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
             const float min_s =
                 fminf(fminf(sm.wmin[0], sm.wmin[1]), fminf(sm.wmin[2], sm.wmin[3]));
             const unsigned bad_s = sm.wflag[0] | sm.wflag[1] | sm.wflag[2] | sm.wflag[3];
-            pow2_norm_spread(max_s, min_s, sc_s, inv_s, ok_s);
+            if constexpr (Normalize) {
+                pow2_norm(max_s, sc_s, inv_s, ok_s);
+            } else {
+                pow2_norm_spread(max_s, min_s, sc_s, inv_s, ok_s);
+            }
             ok_s = ok_s && (bad_s == 0u);
         }
 
@@ -1656,8 +1671,23 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                 for (int i = 0; i < 8; ++i) {
                     const float av = fabsf(rv[i]);
                     rmax           = fmaxf(rmax, av);
-                    if (av > 0.f) rmin = fminf(rmin, av);
+                    if constexpr (!Normalize) {
+                        if (av > 0.f) rmin = fminf(rmin, av);
+                    }
                     if (!isfinite(rv[i])) rbad = 1u;
+                }
+                if constexpr (Normalize) {
+                    float rm =
+                        fmaxf(fmaxf(fabsf(rv[0]), fabsf(rv[1])), fmaxf(fabsf(rv[4]), fabsf(rv[5])));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 2));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 4));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 8));
+                    if (rm > 0.f) rmin = fminf(rmin, rm);
+                    rm = fmaxf(fmaxf(fabsf(rv[2]), fabsf(rv[3])), fmaxf(fabsf(rv[6]), fabsf(rv[7])));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 2));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 4));
+                    rm = fmaxf(rm, __shfl_xor_sync(0xffffffffu, rm, 8));
+                    if (rm > 0.f) rmin = fminf(rmin, rm);
                 }
             }
 #pragma unroll
@@ -1704,10 +1734,10 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                 const bool fp32_blk = ((s_mask >> blk) & 1u) != 0u;
                 if (m_inv == 0.f && !fp32_blk) continue;
                 const bool use_hmma = (!fp32_blk) && (sm.blk_ok[cb] != 0u);
-                accumulate_subblock_8x32<true>(d_acc, ct.solve_h[blk], fb.solve_f[blk], m_inv,
-                                               fp32_blk, use_hmma, sm.s0.p24.x_h, sm.s2.r_f, cb,
-                                               m_sub, sm.blk_inv[cb], a_row, c_row0, c_row1, c_col,
-                                               t, b_col4);
+                accumulate_subblock_8x32<!Normalize>(d_acc, ct.solve_h[blk], fb.solve_f[blk], m_inv,
+                                                     fp32_blk, use_hmma, sm.s0.p24.x_h, sm.s2.r_f,
+                                                     cb, m_sub, sm.blk_inv[cb], a_row, c_row0,
+                                                     c_row1, c_col, t, b_col4);
             }
             const int r0                 = warp * 8 + c_row0;
             const int r1                 = warp * 8 + c_row1;
@@ -1732,21 +1762,40 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                 const float adv  = fabsf(dv);
                 const float adsv = fabsf(dsv);
                 md               = fmaxf(md, adv);
-                if (adv > 0.f) dmin = fminf(dmin, adv);
                 mds              = fmaxf(mds, adsv);
-                if (adsv > 0.f) mnds = fminf(mnds, adsv);
+                if constexpr (!Normalize) {
+                    if (adv > 0.f) dmin = fminf(dmin, adv);
+                    if (adsv > 0.f) mnds = fminf(mnds, adsv);
+                }
                 if (!isfinite(dv)) dbad = 1u;
                 if (!isfinite(dsv) ||
-                    (dv != 0.f && sf != 0.f && (__float_as_uint(dsv) & 0x7f800000u) == 0u)) {
+                    (!Normalize && dv != 0.f && sf != 0.f &&
+                     (__float_as_uint(dsv) & 0x7f800000u) == 0u)) {
                     dsbad = 1u;
                 }
+            }
+            if constexpr (Normalize) {
+                float dm = fmaxf(fmaxf(fabsf(d_acc[0]), fabsf(d_acc[1])),
+                                 fmaxf(fabsf(d_acc[4]), fabsf(d_acc[5])));
+                dm = fmaxf(dm, __shfl_xor_sync(0xffffffffu, dm, 2));
+                dm = fmaxf(dm, __shfl_xor_sync(0xffffffffu, dm, 4));
+                dm = fmaxf(dm, __shfl_xor_sync(0xffffffffu, dm, 8));
+                if (dm > 0.f) dmin = fminf(dmin, dm);
+                dm = fmaxf(fmaxf(fabsf(d_acc[2]), fabsf(d_acc[3])),
+                           fmaxf(fabsf(d_acc[6]), fabsf(d_acc[7])));
+                dm = fmaxf(dm, __shfl_xor_sync(0xffffffffu, dm, 2));
+                dm = fmaxf(dm, __shfl_xor_sync(0xffffffffu, dm, 4));
+                dm = fmaxf(dm, __shfl_xor_sync(0xffffffffu, dm, 8));
+                if (dm > 0.f) dmin = fminf(dmin, dm);
             }
 #pragma unroll
             for (int step = 16; step > 0; step >>= 1) {
                 md   = fmaxf(md, __shfl_xor_sync(0xffffffffu, md, step));
                 dmin = fminf(dmin, __shfl_xor_sync(0xffffffffu, dmin, step));
                 mds  = fmaxf(mds, __shfl_xor_sync(0xffffffffu, mds, step));
-                mnds = fminf(mnds, __shfl_xor_sync(0xffffffffu, mnds, step));
+                if constexpr (!Normalize) {
+                    mnds = fminf(mnds, __shfl_xor_sync(0xffffffffu, mnds, step));
+                }
                 dbad |= __shfl_xor_sync(0xffffffffu, dbad, step);
                 dsbad |= __shfl_xor_sync(0xffffffffu, dsbad, step);
             }
@@ -1790,10 +1839,15 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
         }
         float sc_ds, inv_ds;
         bool ok_ds = false;
-        pow2_norm_spread(max_ds, min_ds, sc_ds, inv_ds, ok_ds);
         float sc_da, inv_da;
         bool ok_da = false;
-        pow2_norm_spread(max_d_all, min_d_all, sc_da, inv_da, ok_da);
+        if constexpr (Normalize) {
+            pow2_norm(max_ds, sc_ds, inv_ds, ok_ds);
+            pow2_norm(max_d_all, sc_da, inv_da, ok_da);
+        } else {
+            pow2_norm_spread(max_ds, min_ds, sc_ds, inv_ds, ok_ds);
+            pow2_norm_spread(max_d_all, min_d_all, sc_da, inv_da, ok_da);
+        }
         ok_ds = ok_ds && ok_da && (bad_ds == 0u);
 
         if (tid < 4) {
@@ -1877,7 +1931,9 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                         state[mi][i]   = sv;
                         const float av = fabsf(sv);
                         ms             = fmaxf(ms, av);
-                        if (av > 0.f) mns = fminf(mns, av);
+                        if constexpr (!Normalize) {
+                            if (av > 0.f) mns = fminf(mns, av);
+                        }
                         if (!isfinite(sv)) sbd = 1u;
                     }
             } else {
@@ -1885,7 +1941,9 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                     st             = sv;
                     const float av = fabsf(sv);
                     ms             = fmaxf(ms, av);
-                    if (av > 0.f) mns = fminf(mns, av);
+                    if constexpr (!Normalize) {
+                        if (av > 0.f) mns = fminf(mns, av);
+                    }
                     if (!isfinite(sv)) sbd = 1u;
                 };
 #pragma unroll
@@ -1915,7 +1973,9 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
 #pragma unroll
             for (int step = 16; step > 0; step >>= 1) {
                 ms  = fmaxf(ms, __shfl_xor_sync(0xffffffffu, ms, step));
-                mns = fminf(mns, __shfl_xor_sync(0xffffffffu, mns, step));
+                if constexpr (!Normalize) {
+                    mns = fminf(mns, __shfl_xor_sync(0xffffffffu, mns, step));
+                }
                 sbd |= __shfl_xor_sync(0xffffffffu, sbd, step);
             }
             if (lane == 0) {

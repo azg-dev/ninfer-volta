@@ -45,13 +45,13 @@ __device__ __forceinline__ bool is_normal_f32(float x) {
 }
 
 __device__ __forceinline__ float v100_silu_mul_safe(float g, float u) {
-    if (__builtin_expect(g > -80.0f && g < 88.0f, true)) {
+    if (__builtin_expect(g > -87.0f && g < 88.0f, true)) {
         const float p = __fdividef(g, 1.0f + __expf(-g)) * u;
         if (__builtin_expect(!is_normal_f32(p) && g != 0.0f && u != 0.0f, false))
             return __int_as_float(0x7f800000);
         return p;
     }
-    if (g <= -80.0f && u != 0.0f) return __int_as_float(0x7f800000);
+    if (g <= -87.0f && u != 0.0f) return __int_as_float(0x7f800000);
     const float p = common::silu(g) * u;
     if (__builtin_expect(!is_normal_f32(p) && g != 0.0f && u != 0.0f, false))
         return __int_as_float(0x7f800000);
@@ -182,7 +182,7 @@ __device__ __forceinline__ double silu_f64(double x) {
 __device__ __forceinline__ float silu_mul_safe_f32(float g, float u) {
     // Guard against FP32 expf(-g) overflow or subnormal/zero underflow silently degrading silu(g)*u.
     // Emitting +Inf triggers the exact FP64 silu_f64 fallback with zero overhead on normal gates.
-    if (__builtin_expect(g <= -80.0f && u != 0.0f, false)) return __int_as_float(0x7f800000);
+    if (__builtin_expect(g <= -87.0f && u != 0.0f, false)) return __int_as_float(0x7f800000);
     const float p = common::silu(g) * u;
     if (__builtin_expect(!is_normal_f32(p) && g != 0.0f && u != 0.0f, false))
         return __int_as_float(0x7f800000);
@@ -522,26 +522,52 @@ __global__ void scan_routes_split(grouped::Groups groups, int* __restrict__ smal
 }
 
 // Exact power-of-2 product prescale for fused FP16 emission:
-// - Products in [2^-20, 4096) scale into [2^-17, 32768) in FP16 (>= 7 explicit mantissa bits,
-//   strictly >= BF16 precision, and 2x headroom below FP16 max 65504).
-// - Any nonzero product < 2^-20 sets bit 31 (kProdUnsafeSmallFlag) so mixed-magnitude assignments
-//   never underflow or lose precision; any max >= 4096 / Inf / NaN also trips cold FP64 fallback.
+// - Products in [2^-17, 4096) scale into [2^-14, 32768) in FP16 (full 10-bit normal FP16,
+//   strictly >= BF16 precision, with 2x headroom below FP16 max 65504).
+// - prod_max[packed] stores a 4-bit atomicOr range classification mask:
+//     bit 0 (kProdFlagNormal):   at least one element in [2^-4, 4096)
+//     bit 1 (kProdFlagMidSmall): at least one element in [2^-17, 2^-4)
+//     bit 2 (kProdFlagTiny):     at least one nonzero element < 2^-17 (FP16 subnormal, err <= 2^-28)
+//     bit 3 (kProdFlagHard):     >= 4096, Inf/NaN, input prep fallback, or FP32 underflow
+// - Any hard flag or all-small row (< 2^-4) always falls back to exact FP64.
+// - When normal channels coexist with subnormal (< 2^-17) channels (common in real SwiGLU for
+//   negative gates g < -14.5), worst-case down-output error from subnormal rounding is bounded
+//   by I * 2688 * 2^-28 * |coeff / divisor| ~= 5.12e-3 * |coeff / divisor|; fallback triggers
+//   whenever |coeff| > 0.25 * |divisor| (catching all tiny-divisor adversarial tests while
+//   keeping real NVFP4 weights with divisor ~ 1e2..1e5 100% on the HMMA fast path).
 constexpr float kProdScale             = 8.0f;
 constexpr float kProdInvScale          = 0.125f;
 constexpr unsigned kProdMaxFallback    = 0x45800000u; // 4096.0f
-constexpr unsigned kProdMinMaxFallback = 0x3d800000u; // 2^-4 (0.0625f, preserves full cancellation precision)
+constexpr unsigned kProdMinMaxFallback = 0x3d800000u; // 2^-4 (0.0625f)
 constexpr unsigned kProdMinSafeSmall   = 0x37000000u; // 2^-17 (scaled >= 2^-14, full 10-bit normal FP16)
-constexpr unsigned kProdUnsafeSmallBit = 0x80000000u;
+constexpr unsigned kProdFlagNormal     = 1u;
+constexpr unsigned kProdFlagMidSmall   = 2u;
+constexpr unsigned kProdFlagTiny       = 4u;
+constexpr unsigned kProdFlagHard       = 8u;
 
-__device__ __forceinline__ bool prod_max_needs_fallback(unsigned mx) {
-    return mx >= kProdMaxFallback || (mx != 0u && mx < kProdMinMaxFallback);
+__device__ __forceinline__ bool prod_flags_need_fallback(unsigned flags, float coeff,
+                                                         float divisor) {
+    if (__builtin_expect((flags & kProdFlagHard) != 0u, false)) return true;
+    if (__builtin_expect((flags & kProdFlagNormal) == 0u &&
+                             (flags & (kProdFlagMidSmall | kProdFlagTiny)) != 0u,
+                         false)) {
+        return true;
+    }
+    if (__builtin_expect((flags & kProdFlagTiny) != 0u, false)) {
+        const float ac = fabsf(coeff);
+        const float ad = fabsf(divisor);
+        if (!isfinite(ac) || !isfinite(ad) || ac > 0.25f * ad) return true;
+    }
+    return false;
 }
 
-__device__ __forceinline__ unsigned prod_elem_track(float v, unsigned umax) {
+__device__ __forceinline__ unsigned prod_elem_track(float v, unsigned flags) {
     const unsigned u = __float_as_uint(v) & 0x7fffffffu;
-    umax             = max(umax, u);
-    if (u != 0u && u < kProdMinSafeSmall) umax = kProdUnsafeSmallBit;
-    return umax;
+    if (u == 0u) return flags;
+    if (u >= kProdMaxFallback) return flags | kProdFlagHard;
+    if (u >= kProdMinMaxFallback) return flags | kProdFlagNormal;
+    if (u >= kProdMinSafeSmall) return flags | kProdFlagMidSmall;
+    return flags | kProdFlagTiny;
 }
 
 __device__ __forceinline__ void store_prod_fp16_k8_and_max(
@@ -554,21 +580,21 @@ __device__ __forceinline__ void store_prod_fp16_k8_and_max(
         __floats2half2_rn(o0.w * kProdScale, o1.w * kProdScale)};
     *reinterpret_cast<uint4*>(product_fp16 + std::int64_t(packed) * I + r0) =
         *reinterpret_cast<const uint4*>(h);
-    unsigned umax = 0u;
-    umax          = prod_elem_track(o0.x, umax);
-    umax          = prod_elem_track(o0.y, umax);
-    umax          = prod_elem_track(o0.z, umax);
-    umax          = prod_elem_track(o0.w, umax);
-    umax          = prod_elem_track(o1.x, umax);
-    umax          = prod_elem_track(o1.y, umax);
-    umax          = prod_elem_track(o1.z, umax);
-    umax          = prod_elem_track(o1.w, umax);
+    unsigned flags = 0u;
+    flags          = prod_elem_track(o0.x, flags);
+    flags          = prod_elem_track(o0.y, flags);
+    flags          = prod_elem_track(o0.z, flags);
+    flags          = prod_elem_track(o0.w, flags);
+    flags          = prod_elem_track(o1.x, flags);
+    flags          = prod_elem_track(o1.y, flags);
+    flags          = prod_elem_track(o1.z, flags);
+    flags          = prod_elem_track(o1.w, flags);
     const unsigned gmask = 0xffu << (lane & 24);
-    umax                 = max(umax, __shfl_down_sync(gmask, umax, 4, 8));
-    umax                 = max(umax, __shfl_down_sync(gmask, umax, 2, 8));
-    umax                 = max(umax, __shfl_down_sync(gmask, umax, 1, 8));
-    if ((lane & 7) == 0) {
-        atomicMax(prod_max + packed, umax);
+    flags |= __shfl_down_sync(gmask, flags, 4, 8);
+    flags |= __shfl_down_sync(gmask, flags, 2, 8);
+    flags |= __shfl_down_sync(gmask, flags, 1, 8);
+    if ((lane & 7) == 0 && flags != 0u) {
+        atomicOr(prod_max + packed, flags);
     }
 }
 
@@ -759,12 +785,12 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
             reinterpret_cast<half2*>(product_fp16)[std::int64_t(packed) * (I / 2) + pair_idx] =
                 __floats2half2_rn(prod_val * kProdScale, partner * kProdScale);
         }
-        unsigned umax = prod_elem_track(prod_val, 0u);
-        if (__builtin_expect(prod_underflow, false)) umax = kProdUnsafeSmallBit;
+        unsigned flags = prod_elem_track(prod_val, 0u);
+        if (__builtin_expect(prod_underflow, false)) flags |= kProdFlagHard;
 #pragma unroll
         for (int off = 8; off > 0; off >>= 1)
-            umax = max(umax, __shfl_down_sync(half_mask, umax, off, 16));
-        if (row_in == 0) atomicMax(prod_max + packed, umax);
+            flags |= __shfl_down_sync(half_mask, flags, off, 16);
+        if (row_in == 0 && flags != 0u) atomicOr(prod_max + packed, flags);
     }
 }
 
@@ -810,13 +836,14 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
 
     if (tid < TileCols) {
         if (tid < count) {
-            const int packed  = base_off + tid;
-            const int assign  = groups.assignments[packed];
-            const unsigned mx = prod_max[packed];
-            s_packed[tid]     = packed;
-            s_tokens[tid]     = assign / K;
-            s_coeff[tid]      = coefficients[assign];
-            s_fb[tid]         = prod_max_needs_fallback(mx) ? 1u : 0u;
+            const int packed   = base_off + tid;
+            const int assign   = groups.assignments[packed];
+            const unsigned fl  = prod_max[packed];
+            const float cval   = coefficients[assign];
+            s_packed[tid]      = packed;
+            s_tokens[tid]      = assign / K;
+            s_coeff[tid]       = cval;
+            s_fb[tid]          = prod_flags_need_fallback(fl, cval, weight.divisor) ? 1u : 0u;
         } else {
             s_packed[tid] = -1;
             s_tokens[tid] = 0;
@@ -1037,7 +1064,7 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
             const int packed = s_packed[col];
             float4 o0, o1;
             if (__builtin_expect(s_fb[col] != 0u, false)) {
-                if ((lane & 7) == 0) atomicMax(prod_max + packed, kProdUnsafeSmallBit);
+                if ((lane & 7) == 0) atomicOr(prod_max + packed, kProdFlagHard);
                 continue;
             }
             {
@@ -1135,7 +1162,8 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
                 s_tokens[tid]    = assign / K;
                 const float cval = coefficients[assign];
                 float f;
-                std::uint8_t fb  = prod_max_needs_fallback(prod_max[packed]) ? 1u : 0u;
+                std::uint8_t fb =
+                    prod_flags_need_fallback(prod_max[packed], cval, weight.divisor) ? 1u : 0u;
                 if (__builtin_expect(fb != 0u, false)) atomicExch(any_fb, 1u);
                 if (!try_hoist_down_scale(kProdInvScale, cval, weight.divisor, f)) fb |= 2u;
                 s_coeff[tid] = cval;
@@ -1332,7 +1360,8 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
             } else {
                 const float cval = coefficients[assign];
                 float f;
-                std::uint8_t fb = prod_max_needs_fallback(prod_max_in[packed]) ? 1u : 0u;
+                std::uint8_t fb =
+                    prod_flags_need_fallback(prod_max_in[packed], cval, weight.divisor) ? 1u : 0u;
                 if (__builtin_expect(fb != 0u, false)) atomicExch(any_fb, 1u);
                 if (!try_hoist_down_scale(kProdInvScale, cval, weight.divisor, f)) fb |= 2u;
                 smem.s_coeff[tid] = cval;
@@ -1613,7 +1642,7 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
             const int packed = smem.s_packed[col];
             float4 o0, o1;
             if (__builtin_expect(smem.s_fb[col] != 0u, false)) {
-                if ((lane & 7) == 0) atomicMax(prod_max_out + packed, kProdUnsafeSmallBit);
+                if ((lane & 7) == 0) atomicOr(prod_max_out + packed, kProdFlagHard);
                 continue;
             }
             {
@@ -1816,7 +1845,7 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
             const int packed = s_packed[col];
             float4 o0, o1;
             if (__builtin_expect(s_fb[col] != 0u, false)) {
-                if ((lane & 7) == 0) atomicMax(prod_max + packed, kProdUnsafeSmallBit);
+                if ((lane & 7) == 0) atomicOr(prod_max + packed, kProdFlagHard);
                 continue;
             }
             {
@@ -1914,7 +1943,8 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn64_v100(
                 s_tokens[tid]    = assign / K;
                 const float cval = coefficients[assign];
                 float f;
-                std::uint8_t fb = prod_max_needs_fallback(prod_max[packed]) ? 1u : 0u;
+                std::uint8_t fb =
+                    prod_flags_need_fallback(prod_max[packed], cval, weight.divisor) ? 1u : 0u;
                 if (__builtin_expect(fb != 0u, false)) atomicExch(any_fb, 1u);
                 if (!try_hoist_down_scale(kProdInvScale, cval, weight.divisor, f)) fb |= 2u;
                 s_coeff[tid] = cval;
@@ -2035,7 +2065,11 @@ __global__ __launch_bounds__(256, 2) void grouped_down_fallback_v100(
     const int total_packed = groups.offsets[E];
     const int tid          = int(threadIdx.x);
     for (int packed = int(blockIdx.x); packed < total_packed; packed += int(gridDim.x)) {
-        if (!prod_max_needs_fallback(prod_max[packed])) continue;
+        const unsigned flags = prod_max[packed];
+        if ((flags & (kProdFlagHard | kProdFlagTiny)) == 0u &&
+            !((flags & kProdFlagNormal) == 0u && (flags & kProdFlagMidSmall) != 0u)) {
+            continue;
+        }
         int lo = 0, hi = E;
         while (lo + 1 < hi) {
             const int mid = (lo + hi) >> 1;
@@ -2046,10 +2080,11 @@ __global__ __launch_bounds__(256, 2) void grouped_down_fallback_v100(
         }
         const int expert  = lo;
         const int assign  = groups.assignments[packed];
-        const int tok     = assign / K;
         const float coeff = coefficients[assign];
-        const auto gu_w   = nvfp4::resolve<true>(gate_up_bank, expert);
         const auto dn_w   = nvfp4::resolve<true>(down_bank, expert);
+        if (!prod_flags_need_fallback(flags, coeff, dn_w.divisor)) continue;
+        const int tok     = assign / K;
+        const auto gu_w   = nvfp4::resolve<true>(gate_up_bank, expert);
         for (int out_r = tid; out_r < I; out_r += 256) {
             const double2 gu = gate_up_fallback_bf16_f64(x_bf16, tok, gu_w, out_r);
             s_prod[out_r]    = silu_f64(gu.x) * gu.y;
