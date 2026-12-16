@@ -1,11 +1,12 @@
 # v100-qwen4-35b-a3b: Tesla V100 32 GB CLI/Serve deployment example.
-# Set model.path to your qwen4_35b_a3b.ninfer artifact before use.
-# Works directly with the standard upstream qwen4_35b_a3b.ninfer artifact (zero repacking required).
-# Requires an artifact containing Text, Vision, and DFlash2 (MTP and the optimized Q4 proposal head are also supported).
+# Set model.path to your qwen4_35b_a3b.ninfer (or qwen4_35b_a3b_unbound.ninfer) artifact before use.
+# Works directly with the standard upstream Qwen4 .ninfer artifacts (zero repacking required).
+# Requires an artifact containing Text, Vision, and DFlash2 or MTP (both full FP8 and optimized Q4 heads supported).
 # With ple_placement = "auto", the 10.7 GiB NF4 PLE table automatically resides in Host RAM when
 # >= ~19 GiB free/reclaimable host RAM (including Linux ZFS ARC) is available, or transparently
-# falls back to direct io_uring Disk PLE — leaving ~9.4 GiB GPU FP8 KV context (~884K tokens, ~3.4 x 262K).
+# falls back to direct io_uring Disk PLE — leaving ~9.3 GiB GPU FP8 KV context (~786K-859K tokens, ~3.0-3.3 x 262K).
 # Setting host_capacity = "0B" avoids pinning an unused ~8.6 GiB host spillover cache on 32 GiB hosts.
+# Optional: kv_dtype = "int4" enables register-only RHT+INT4 G32 KV cache (~1.33M KV tokens on Unbound, +68.9%).
 
 [model]
 path = "/path/to/qwen4_35b_a3b.ninfer"
@@ -14,22 +15,22 @@ vision = true
 [engine]
 max_context = 262144 # Per-request limit (model supports up to 1,048,576; verified up to 121K live prefill on V100).
 max_concurrency = 4
-kv_dtype = "fp8"
+kv_dtype = "fp8" # Default lossless FP8 KV; set "int4" for opt-in RHT+INT4 G32 KV (+68.9% KV capacity).
 linear_state_dtype = "fp32"
 ple_placement = "auto" # auto: Device if fits, else Host RAM (~10.7 GiB + 8 GiB headroom), else Disk io_uring.
 context_capacity = "auto"
 memory_headroom = "512MiB"
-prefill_chunk = 4096
+prefill_chunk = 8192 # B4 slimmed workspace fits 8192 chunks with zero KV regression (~786K-859K FP8 KV, >=534 MiB free).
 cuda_graph = true
 pending_timeout = "600s"
 
 [context_cache]
-host_capacity = "0B" # GPU VRAM already holds ~884K FP8 KV tokens (~3.4 x 262K); preserves host RAM for Host PLE.
+host_capacity = "0B" # GPU VRAM already holds ~786K-859K FP8 KV tokens (~3.0-3.3 x 262K); preserves host RAM for Host PLE.
 
 [speculative]
-backend = "dflash2"
+backend = "dflash2" # Use "mtp" with draft_tokens = 3 for MTP-only artifacts (e.g., qwen4_35b_a3b_unbound.ninfer).
 draft_tokens = 7
-proposal_head = "full" # "full" (FP8 Volta QPN HMMA, higher acceptance) or "optimized" (Q4 head, slightly faster/round).
+proposal_head = "optimized" # "optimized" (native VoltaQpn Q4_G64_FP16 head, fastest) or "full" (FP8 Volta QPN HMMA).
 # Optional context-lookup n-gram drafting (works standalone with backend = "none" or hybrid with dflash2/mtp):
 # lookup_ngram = 5
 # lookup_draft_tokens = 7 # Up to 15 in standalone mode (backend = "none"), or <= draft_tokens in hybrid mode.
