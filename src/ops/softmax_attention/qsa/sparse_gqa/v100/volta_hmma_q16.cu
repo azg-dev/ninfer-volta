@@ -771,7 +771,9 @@ __launch_bounds__(128, 2) __global__ void classify_tiles_quad_volta(
                                                          : a.ids[q * 512 + i];
             const unsigned mask =
                 (0x01010101u << m) & (i == work.count ? ~0u >> ((4 - tail) * 8) : ~0u);
-            unsigned slot = (unsigned(id) * 2654435761u) >> 20;
+            // Page-preserving hash: keeps the 4 blocks of each 16-key KV page in 4 consecutive
+            // hash slots so blocks from the same page stay adjacent within each Gray class / tile.
+            unsigned slot = (((unsigned(id >> 2) * 2654435761u) >> 20) & ~3u) | (unsigned(id) & 3u);
             for (;;) {
                 const int prior = atomicCAS(&ids[slot], -1, id);
                 if (prior == -1 || prior == id) {
@@ -862,59 +864,85 @@ template <bool Ragged>
 __device__ __forceinline__ void store_quad_direct(
     const SparseGqaKernelArguments<GeometryQ16, Ragged>& a, std::int64_t q, int first_head,
     const float (&acc)[8][8], bool first_active, int unscale_exp, const float (&sum)[2], int m0,
-    int m1, int qp, int k_half, int lane) {
-    const int h0 = first_head + m0;
-    const int h1 = first_head + m1;
+    int m1, int qp, int k_half, int lane, float* ep_warp) {
+    const int hi = (lane >> 4) & 1;
     const int c0 = qp * 64 + (lane & 2);
-    if (first_active) {
-#pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            const int d0 = c0 + (b ^ k_half) * 8;
-            const int d4 = d0 + 4;
-            sparse_gqa_store(a, q, h0, d0, 0.0f, 0.0f);
-            sparse_gqa_store(a, q, h0, d4, 0.0f, 0.0f);
-            sparse_gqa_store(a, q, h1, d0, 0.0f, 0.0f);
-            sparse_gqa_store(a, q, h1, d4, 0.0f, 0.0f);
-        }
-        return;
-    }
-    const float inv0 = sum[0] == 0.0f ? 0.0f : __frcp_rn(sum[0]);
-    const float inv1 = sum[1] == 0.0f ? 0.0f : __frcp_rn(sum[1]);
-    bool fast_ok     = (unscale_exp >= -110 && unscale_exp <= 110);
+    const int r0 = m0 & 3;
+    const int r1 = m1 & 3;
+
     float s0 = 0.0f, s1 = 0.0f;
-    if (fast_ok) {
-        const float unscale = __uint_as_float(unsigned(unscale_exp + 127) << 23);
-        s0                  = unscale * inv0;
-        s1                  = unscale * inv1;
-        fast_ok             = (sum[0] <= 0.0f || quad_is_normal_f32(s0)) &&
-                              (sum[1] <= 0.0f || quad_is_normal_f32(s1));
+    float f0 = 0.0f, f1 = 0.0f, um1 = 1.0f;
+    bool fast_ok = true;
+    if (!first_active) {
+        const float inv0 = sum[0] == 0.0f ? 0.0f : __frcp_rn(sum[0]);
+        const float inv1 = sum[1] == 0.0f ? 0.0f : __frcp_rn(sum[1]);
+        fast_ok          = (unscale_exp >= -110 && unscale_exp <= 110);
+        if (fast_ok) {
+            const float unscale = __uint_as_float(unsigned(unscale_exp + 127) << 23);
+            s0                  = unscale * inv0;
+            s1                  = unscale * inv1;
+            fast_ok             = (sum[0] <= 0.0f || quad_is_normal_f32(s0)) &&
+                                  (sum[1] <= 0.0f || quad_is_normal_f32(s1));
+        }
+        if (!fast_ok) {
+            const int s0_exp = unscale_exp / 2;
+            const int s1_exp = unscale_exp - s0_exp;
+            const float um0  = __uint_as_float(unsigned(s0_exp + 127) << 23);
+            um1              = __uint_as_float(unsigned(s1_exp + 127) << 23);
+            f0               = inv0 * um0;
+            f1               = inv1 * um0;
+        }
     }
-    if (__builtin_expect(fast_ok, true)) {
+
+    // 2-pass coalesced SMEM epilogue reusing dead s.q (4 heads x 256 floats = 4 KiB/warp):
+    // Pass 0 (hi==0 -> heads 0..3), Pass 1 (hi==1 -> heads 4..7); each pass issues 4 coalesced
+    // 128B LDG.128 gate loads and 4 coalesced 128B STG.128 BF16 output stores.
 #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            const int d0 = c0 + (b ^ k_half) * 8;
-            const int d4 = d0 + 4;
-            sparse_gqa_store(a, q, h0, d0, acc[b][0] * s0, acc[b][1] * s0);
-            sparse_gqa_store(a, q, h0, d4, acc[b][4] * s0, acc[b][5] * s0);
-            sparse_gqa_store(a, q, h1, d0, acc[b][2] * s1, acc[b][3] * s1);
-            sparse_gqa_store(a, q, h1, d4, acc[b][6] * s1, acc[b][7] * s1);
-        }
-    } else {
-        const int s0_exp = unscale_exp / 2;
-        const int s1_exp = unscale_exp - s0_exp;
-        const float um0  = __uint_as_float(unsigned(s0_exp + 127) << 23);
-        const float um1  = __uint_as_float(unsigned(s1_exp + 127) << 23);
-        const float f0   = inv0 * um0;
-        const float f1   = inv1 * um0;
+    for (int hg = 0; hg < 2; ++hg) {
+        if (hi == hg) {
+            if (first_active) {
 #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            const int d0 = c0 + (b ^ k_half) * 8;
-            const int d4 = d0 + 4;
-            sparse_gqa_store(a, q, h0, d0, (acc[b][0] * f0) * um1, (acc[b][1] * f0) * um1);
-            sparse_gqa_store(a, q, h0, d4, (acc[b][4] * f0) * um1, (acc[b][5] * f0) * um1);
-            sparse_gqa_store(a, q, h1, d0, (acc[b][2] * f1) * um1, (acc[b][3] * f1) * um1);
-            sparse_gqa_store(a, q, h1, d4, (acc[b][6] * f1) * um1, (acc[b][7] * f1) * um1);
+                for (int b = 0; b < 8; ++b) {
+                    const int d0 = c0 + (b ^ k_half) * 8;
+                    const int d4 = d0 + 4;
+                    common::store_vec(ep_warp + r0 * 256 + d0, make_float2(0.0f, 0.0f));
+                    common::store_vec(ep_warp + r0 * 256 + d4, make_float2(0.0f, 0.0f));
+                    common::store_vec(ep_warp + r1 * 256 + d0, make_float2(0.0f, 0.0f));
+                    common::store_vec(ep_warp + r1 * 256 + d4, make_float2(0.0f, 0.0f));
+                }
+            } else if (__builtin_expect(fast_ok, true)) {
+#pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    const int d0 = c0 + (b ^ k_half) * 8;
+                    const int d4 = d0 + 4;
+                    common::store_vec(ep_warp + r0 * 256 + d0,
+                                      make_float2(acc[b][0] * s0, acc[b][1] * s0));
+                    common::store_vec(ep_warp + r0 * 256 + d4,
+                                      make_float2(acc[b][4] * s0, acc[b][5] * s0));
+                    common::store_vec(ep_warp + r1 * 256 + d0,
+                                      make_float2(acc[b][2] * s1, acc[b][3] * s1));
+                    common::store_vec(ep_warp + r1 * 256 + d4,
+                                      make_float2(acc[b][6] * s1, acc[b][7] * s1));
+                }
+            } else {
+#pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    const int d0 = c0 + (b ^ k_half) * 8;
+                    const int d4 = d0 + 4;
+                    common::store_vec(ep_warp + r0 * 256 + d0,
+                                      make_float2((acc[b][0] * f0) * um1, (acc[b][1] * f0) * um1));
+                    common::store_vec(ep_warp + r0 * 256 + d4,
+                                      make_float2((acc[b][4] * f0) * um1, (acc[b][5] * f0) * um1));
+                    common::store_vec(ep_warp + r1 * 256 + d0,
+                                      make_float2((acc[b][2] * f1) * um1, (acc[b][3] * f1) * um1));
+                    common::store_vec(ep_warp + r1 * 256 + d4,
+                                      make_float2((acc[b][6] * f1) * um1, (acc[b][7] * f1) * um1));
+                }
+            }
         }
+        __syncwarp();
+        sparse_gqa_compact_store_vector<false, 4>(a, q, first_head + hg * 4, ep_warp);
+        __syncwarp();
     }
 }
 
@@ -923,57 +951,78 @@ __device__ __forceinline__ void store_quad_partial(
     const SparseGqaKernelArguments<GeometryQ16, Ragged>& a, std::int64_t q, int split,
     int first_head, const float (&acc)[8][8], bool first_active, int unscale_exp,
     const float (&maximum)[2], const float (&sum)[2], int m0, int m1, int qp, int k_half,
-    int lane) {
-    const auto r0 = a.partial_row(q, split, first_head + m0);
-    const auto r1 = a.partial_row(q, split, first_head + m1);
+    int lane, float* ep_warp) {
+    const int hi  = (lane >> 4) & 1;
     const int c0  = qp * 64 + (lane & 2);
+    const int r0  = m0 & 3;
+    const int r1  = m1 & 3;
     if (qp == 0 && (lane & 2) == 0) {
-        a.maximum[r0] = maximum[0];
-        a.sum[r0]     = sum[0];
-        a.maximum[r1] = maximum[1];
-        a.sum[r1]     = sum[1];
+        const auto pr0 = a.partial_row(q, split, first_head + m0);
+        const auto pr1 = a.partial_row(q, split, first_head + m1);
+        a.maximum[pr0] = maximum[0];
+        a.sum[pr0]     = sum[0];
+        a.maximum[pr1] = maximum[1];
+        a.sum[pr1]     = sum[1];
     }
-    if (first_active) {
+    const bool fast_ok = !first_active && (unscale_exp >= -120 && unscale_exp <= 120);
+    const float unscale =
+        fast_ok ? __uint_as_float(unsigned(unscale_exp + 127) << 23) : 1.0f;
+    float um0 = 1.0f, um1 = 1.0f;
+    if (!first_active && !fast_ok) split_pow2_2(unscale_exp, um0, um1);
+
 #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            const int d0 = c0 + (b ^ k_half) * 8;
-            const int d4 = d0 + 4;
-            common::store_vec(a.numerator + r0 * 256 + d0, make_float2(0.0f, 0.0f));
-            common::store_vec(a.numerator + r0 * 256 + d4, make_float2(0.0f, 0.0f));
-            common::store_vec(a.numerator + r1 * 256 + d0, make_float2(0.0f, 0.0f));
-            common::store_vec(a.numerator + r1 * 256 + d4, make_float2(0.0f, 0.0f));
-        }
-    } else if (__builtin_expect(unscale_exp >= -120 && unscale_exp <= 120, true)) {
-        const float unscale = __uint_as_float(unsigned(unscale_exp + 127) << 23);
+    for (int hg = 0; hg < 2; ++hg) {
+        if (hi == hg) {
+            if (first_active) {
 #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            const int d0 = c0 + (b ^ k_half) * 8;
-            const int d4 = d0 + 4;
-            common::store_vec(a.numerator + r0 * 256 + d0,
-                              make_float2(acc[b][0] * unscale, acc[b][1] * unscale));
-            common::store_vec(a.numerator + r0 * 256 + d4,
-                              make_float2(acc[b][4] * unscale, acc[b][5] * unscale));
-            common::store_vec(a.numerator + r1 * 256 + d0,
-                              make_float2(acc[b][2] * unscale, acc[b][3] * unscale));
-            common::store_vec(a.numerator + r1 * 256 + d4,
-                              make_float2(acc[b][6] * unscale, acc[b][7] * unscale));
-        }
-    } else {
-        float um0, um1;
-        split_pow2_2(unscale_exp, um0, um1);
+                for (int b = 0; b < 8; ++b) {
+                    const int d0 = c0 + (b ^ k_half) * 8;
+                    const int d4 = d0 + 4;
+                    common::store_vec(ep_warp + r0 * 256 + d0, make_float2(0.0f, 0.0f));
+                    common::store_vec(ep_warp + r0 * 256 + d4, make_float2(0.0f, 0.0f));
+                    common::store_vec(ep_warp + r1 * 256 + d0, make_float2(0.0f, 0.0f));
+                    common::store_vec(ep_warp + r1 * 256 + d4, make_float2(0.0f, 0.0f));
+                }
+            } else if (__builtin_expect(fast_ok, true)) {
 #pragma unroll
-        for (int b = 0; b < 8; ++b) {
-            const int d0 = c0 + (b ^ k_half) * 8;
-            const int d4 = d0 + 4;
-            common::store_vec(a.numerator + r0 * 256 + d0,
-                              make_float2((acc[b][0] * um0) * um1, (acc[b][1] * um0) * um1));
-            common::store_vec(a.numerator + r0 * 256 + d4,
-                              make_float2((acc[b][4] * um0) * um1, (acc[b][5] * um0) * um1));
-            common::store_vec(a.numerator + r1 * 256 + d0,
-                              make_float2((acc[b][2] * um0) * um1, (acc[b][3] * um0) * um1));
-            common::store_vec(a.numerator + r1 * 256 + d4,
-                              make_float2((acc[b][6] * um0) * um1, (acc[b][7] * um0) * um1));
+                for (int b = 0; b < 8; ++b) {
+                    const int d0 = c0 + (b ^ k_half) * 8;
+                    const int d4 = d0 + 4;
+                    common::store_vec(ep_warp + r0 * 256 + d0,
+                                      make_float2(acc[b][0] * unscale, acc[b][1] * unscale));
+                    common::store_vec(ep_warp + r0 * 256 + d4,
+                                      make_float2(acc[b][4] * unscale, acc[b][5] * unscale));
+                    common::store_vec(ep_warp + r1 * 256 + d0,
+                                      make_float2(acc[b][2] * unscale, acc[b][3] * unscale));
+                    common::store_vec(ep_warp + r1 * 256 + d4,
+                                      make_float2(acc[b][6] * unscale, acc[b][7] * unscale));
+                }
+            } else {
+#pragma unroll
+                for (int b = 0; b < 8; ++b) {
+                    const int d0 = c0 + (b ^ k_half) * 8;
+                    const int d4 = d0 + 4;
+                    common::store_vec(ep_warp + r0 * 256 + d0,
+                                      make_float2((acc[b][0] * um0) * um1, (acc[b][1] * um0) * um1));
+                    common::store_vec(ep_warp + r0 * 256 + d4,
+                                      make_float2((acc[b][4] * um0) * um1, (acc[b][5] * um0) * um1));
+                    common::store_vec(ep_warp + r1 * 256 + d0,
+                                      make_float2((acc[b][2] * um0) * um1, (acc[b][3] * um0) * um1));
+                    common::store_vec(ep_warp + r1 * 256 + d4,
+                                      make_float2((acc[b][6] * um0) * um1, (acc[b][7] * um0) * um1));
+                }
+            }
         }
+        __syncwarp();
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            const auto prow = a.partial_row(q, split, first_head + hg * 4 + h);
+            const float4 v0 = common::load_vec<float4>(ep_warp + h * 256 + lane * 8);
+            const float4 v1 = common::load_vec<float4>(ep_warp + h * 256 + lane * 8 + 4);
+            common::store_vec(a.numerator + prow * 256 + lane * 8, v0);
+            common::store_vec(a.numerator + prow * 256 + lane * 8 + 4, v1);
+        }
+        __syncwarp();
     }
 }
 
@@ -2138,10 +2187,14 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
     const float sum[2]{k_half ? other_sum : my_sum, k_half ? my_sum : other_sum};
     const int unscale_exp = -u_cur;
 
+    // CTA-uniform barrier so all 4 warps finish reading s.q before reusing it as epilogue staging.
+    __syncthreads();
+    float* const ep_warp = reinterpret_cast<float*>(s.q) + warp * 1024;
+
     if (a.numerator) {
         if (!live) return;
         store_quad_partial(a, q, int(blockIdx.y), first_head, o, first_active, unscale_exp, maximum,
-                           sum, m0, m1, qp, k_half, lane);
+                           sum, m0, m1, qp, k_half, lane, ep_warp);
         return;
     }
     if (warp >= sub_n) return;
@@ -2152,8 +2205,8 @@ __launch_bounds__(128, 3) __global__ void qsa_volta_hmma_quad_kernel(
         }
         return;
     }
-    store_quad_direct(a, q, first_head, o, first_active, unscale_exp, sum, m0, m1, qp, k_half,
-                      lane);
+    store_quad_direct(a, q, first_head, o, first_active, unscale_exp, sum, m0, m1, qp, k_half, lane,
+                      ep_warp);
 }
 
 template <bool Vector, bool Ragged>

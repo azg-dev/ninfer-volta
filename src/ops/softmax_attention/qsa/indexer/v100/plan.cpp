@@ -47,11 +47,30 @@ IndexerWindowPlan select_indexer_window(IndexerPlan plan, int width, int batch, 
         constexpr int tile = 4;
         return {tile, ((width + tile - 1) / tile) * batch * plan.partitions, int(slots), 2};
     }
-    const int tile    = span <= 4 ? 4 : span <= 8 ? 8 : span <= 16 ? 16 : 32;
-    const int groups  = ((width + tile - 1) / tile) * batch;
-    const auto tiles  = std::int64_t(groups) * (plan.columns / kIndexerStageKeys<kIndexHeadDim>);
-    const int workers = indexer_workers(4, sms, tiles);
-    const int stripes = (workers + groups - 1) / groups;
+    const int tile   = span <= 4 ? 4 : span <= 8 ? 8 : span <= 16 ? 16 : span <= 32 ? 32 : 64;
+    const int groups = ((width + tile - 1) / tile) * batch;
+    const int ktiles = plan.columns / kIndexerStageKeys<kIndexHeadDim>;
+    const auto tiles = std::int64_t(groups) * ktiles;
+    int stripes;
+    if (tile >= 64) {
+        // 1 CTA/SM (512 threads = 16 warps/SM): pick the fewest stripes (<= 2 waves) that fill
+        // whole SM waves to avoid both wave-quantization tails and redundant Q-tile re-staging.
+        const int max_stripes = std::max(1, std::min(ktiles, (2 * sms + groups - 1) / groups));
+        stripes               = 1;
+        double best_eff       = -1.0;
+        for (int s = 1; s <= max_stripes; ++s) {
+            const int ctas  = s * groups;
+            const int waves = (ctas + sms - 1) / sms;
+            const double eff = double(ctas) / double(waves * sms);
+            if (eff > best_eff + 1e-6) {
+                best_eff = eff;
+                stripes  = s;
+            }
+        }
+    } else {
+        const int workers = indexer_workers(4, sms, tiles);
+        stripes           = (workers + groups - 1) / groups;
+    }
     return {tile, stripes * groups, int(slots * plan.partitions), 2};
 }
 

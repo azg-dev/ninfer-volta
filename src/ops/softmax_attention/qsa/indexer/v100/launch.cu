@@ -11,8 +11,8 @@ namespace ninfer::ops::detail::qsa {
 namespace {
 
 template <bool Vector, class Arguments>
-__global__ __launch_bounds__(256) void indexer_mma_partition_v100(const __grid_constant__ Arguments a,
-                                                                  int first_part) {
+__global__ __launch_bounds__(256, 1) void indexer_mma_partition_v100(const __grid_constant__ Arguments a,
+                                                                     int first_part) {
     constexpr int Tile = 4;
     extern __shared__ __align__(16) half pipe[];
     constexpr std::size_t kPipeElems = kIndexerV100HmmaSmemBytes<Tile> / sizeof(half);
@@ -44,7 +44,7 @@ __global__ __launch_bounds__(256) void indexer_mma_partition_v100(const __grid_c
 
 template <int Tile, bool Vector, class Arguments>
 void launch_score(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
-    constexpr int threads = Tile >= 16 ? 256 : 128;
+    constexpr int threads = Tile >= 64 ? 512 : Tile >= 16 ? 256 : 128;
     constexpr auto kernel = indexer_score_v100_hmma_kernel<Tile, Vector, Arguments>;
     constexpr int bytes   = static_cast<int>(kIndexerV100HmmaSmemBytes<Tile>);
     const int shared      = common::prepare_shared<bytes, kernel, true>();
@@ -103,20 +103,23 @@ void launch_scoring_window(Arguments a, IndexerPlan plan, IndexerWindowPlan wind
         case 16:
             launch_score<16, Vector>(a, window, stream);
             break;
-        default:
+        case 32:
             launch_score<32, Vector>(a, window, stream);
+            break;
+        default:
+            launch_score<64, Vector>(a, window, stream);
             break;
         }
     }
     if (a.partitions == 1) {
         if (plan.window_queries <= 4)
-            launch_indexer_single_select<8, 2, true>(a, window.select_workers, stream,
+            launch_indexer_single_select<8, 8, true>(a, window.select_workers, stream,
                                                      plan.patch_nodes != 0);
         else
-            launch_indexer_single_select<8, 2>(a, window.select_workers, stream,
+            launch_indexer_single_select<8, 8>(a, window.select_workers, stream,
                                                plan.patch_nodes != 0);
     } else {
-        indexer_partition_select<kIndexerPartition, 8, 2>
+        indexer_partition_select<kIndexerPartition, 8, 8>
             <<<window.select_workers, 256, 0, stream>>>(a);
         launch_merge(a, stream);
     }
