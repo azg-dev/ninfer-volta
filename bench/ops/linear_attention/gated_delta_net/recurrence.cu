@@ -225,10 +225,12 @@ std::vector<BenchRow> run_prefill(const Options& options, std::int32_t tokens,
     MemoryArena workspace(workspace_storage.span());
     const auto backing = workspace.storage().subspan(0, bytes);
     auto* qk =
-        chunked ? static_cast<chunked_detail::QkChunk*>(layout.qk.bind(backing).data) : nullptr;
+        force_chunked ? static_cast<chunked_detail::QkChunk*>(layout.qk.bind(backing).data)
+                      : nullptr;
     auto* control =
-        chunked ? static_cast<chunked_detail::ControlChunk*>(layout.control.bind(backing).data)
-                : nullptr;
+        force_chunked
+            ? static_cast<chunked_detail::ControlChunk*>(layout.control.bind(backing).data)
+            : nullptr;
     const gated_delta_net_detail::RecurrenceOperands args{static_cast<const __nv_bfloat16*>(q.data),
                                                           static_cast<const __nv_bfloat16*>(k.data),
                                                           static_cast<const __nv_bfloat16*>(v.data),

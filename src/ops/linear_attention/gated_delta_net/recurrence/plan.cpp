@@ -1,4 +1,7 @@
 #include "ops/linear_attention/gated_delta_net/recurrence/plan.h"
+#if NINFER_TARGET_V100
+#    include "ops/linear_attention/gated_delta_net/recurrence/v100/chunk64.h"
+#endif
 
 #include <algorithm>
 
@@ -14,9 +17,17 @@ int select_value_tile(int qk_heads, int value_heads, int tokens, int sm_count) {
 }
 
 chunked::WorkspaceLayout recurrence_workspace_layout(int qk_heads, int value_heads, int tokens) {
-    return select_recurrence_route(qk_heads, value_heads, tokens) == RecurrenceRoute::Recurrent
-               ? chunked::WorkspaceLayout{}
-               : chunked::workspace_layout(qk_heads, value_heads, tokens);
+    if (select_recurrence_route(qk_heads, value_heads, tokens) == RecurrenceRoute::Recurrent) {
+        return chunked::WorkspaceLayout{};
+    }
+#if NINFER_TARGET_V100
+    if (tokens >= v100::kMinChunk64Tokens) {
+        const auto layout64 = v100::chunk64_workspace_layout(qk_heads, value_heads, tokens);
+        return chunked::WorkspaceLayout{layout64.qk, layout64.control, layout64.fallback.region,
+                                        layout64.total_bytes};
+    }
+#endif
+    return chunked::workspace_layout(qk_heads, value_heads, tokens);
 }
 
 std::size_t ragged_workspace_capacity(int qk_heads, int value_heads, int max_tokens,

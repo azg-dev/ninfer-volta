@@ -4,6 +4,9 @@
 #include "ops/linear_attention/gated_delta_net/recurrence/chunked/launch.h"
 #include "ops/linear_attention/gated_delta_net/recurrence/plan.h"
 #include "ops/linear_attention/gated_delta_net/recurrence/launch.h"
+#if NINFER_TARGET_V100
+#    include "ops/linear_attention/gated_delta_net/recurrence/v100/chunk64.h"
+#endif
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
@@ -250,10 +253,19 @@ void execute(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
     auto scope         = ws.scope();
     const auto& layout = plan.workspace;
     const auto backing = ws.alloc_bytes(layout.total_bytes);
-    auto* qk           = static_cast<chunked::QkChunk*>(layout.qk.bind(backing).data);
-    auto* control      = static_cast<chunked::ControlChunk*>(layout.control.bind(backing).data);
     const auto args    = make_operands(q, k, v, g, beta, scale, ssm_state_in, ssm_state_out, out,
                                        source_offset, destination_offset);
+#if NINFER_TARGET_V100
+    if (args.tokens >= gdn::v100::kMinChunk64Tokens) {
+        auto* qk64 = static_cast<gdn::v100::QkChunk64*>(layout.qk.bind(backing).data);
+        auto* ct64 = static_cast<gdn::v100::ControlChunk64*>(layout.control.bind(backing).data);
+        auto* fb64 = static_cast<gdn::v100::ControlFallback64*>(layout.index.bind(backing).data);
+        gdn::v100::launch_chunk64(args, qk64, ct64, fb64, normalize_qk, execution.stream());
+        return;
+    }
+#endif
+    auto* qk      = static_cast<chunked::QkChunk*>(layout.qk.bind(backing).data);
+    auto* control = static_cast<chunked::ControlChunk*>(layout.control.bind(backing).data);
     chunked::launch_prepare(args, qk, control, normalize_qk, execution.stream());
     chunked::launch_recurrence(args, qk, control, plan.value_tile, execution.stream());
 }

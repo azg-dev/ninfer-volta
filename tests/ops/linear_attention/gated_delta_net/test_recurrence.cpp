@@ -1381,6 +1381,10 @@ int main(int argc, char** argv) {
     // The first checkpoint is the aligned T=64 prefix of the identical T=65 stress input.
     add({"27b strong continuation", 16, 48, 65, true}, 12065U, InputPattern::StrongDecay, true,
         {64, 1});
+    add({"35b bt64 crossover", 16, 32, 192, true}, 16192U, InputPattern::Ordinary);
+    add({"35b bt64 crossover tail", 16, 32, 193, true}, 16193U, InputPattern::Ordinary, true);
+    add({"35b raw near collinear", 16, 32, 257, false}, 16257U, InputPattern::NearCollinear, true);
+    add({"35b strong decay bt64", 16, 32, 1345, true}, 16345U, InputPattern::StrongDecay, true);
 
     add({"27b prefill continuation", 16, 48, 2049, true}, 14249U, InputPattern::ZeroState, false,
         {1024, 1024, 1});

@@ -4,6 +4,9 @@ set(ninfer_gdn_chunk_target ninfer_ops)
 if(NINFER_TARGET STREQUAL "v100")
   # These self-contained kernels retain better code generation without device linking.
   set(ninfer_gdn_chunk_target ninfer_ops_non_rdc)
+  target_sources(ninfer_ops_non_rdc PRIVATE
+    "${CMAKE_CURRENT_LIST_DIR}/recurrence/v100/chunk64.cu"
+  )
 endif()
 target_sources(${ninfer_gdn_chunk_target} PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/recurrence/chunked/prepare.cu"
