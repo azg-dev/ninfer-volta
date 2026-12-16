@@ -56,9 +56,9 @@ struct ShapeCase {
     IndexSampler column_sampler              = nullptr;
     // Bind a native BF16 prefix view into a larger parent with a poisoned unused suffix.
     std::int32_t parent_rows = 0;
-    bool volta_packed = false;
     // Exercise borrowing scratch from a caller arena that already owns live bytes.
     std::size_t workspace_prefix = 0;
+    bool volta_packed            = false;
 };
 
 void cpu_linear_gemm_fp64(const float* weight, const float* activation, double* output,

@@ -1,6 +1,9 @@
 #include "ops/linear/projection/q4/q4_dispatch.h"
 #include "ops/linear/projection/q4/q4_shapes.h"
 #include "core/platform.h"
+#if NINFER_TARGET_V100
+#include "ops/linear/projection/q4/v100/volta_qpn.h"
+#endif
 #include <array>
 #include <stdexcept>
 
@@ -49,6 +52,13 @@ Q4Launch select_q4_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
 
 void q4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
                  cudaStream_t stream) {
-    select_q4_launch(weight.n, weight.k, x.ne[1], policy)(x, weight, out, stream);
+    const auto launch = select_q4_launch(weight.n, weight.k, x.ne[1], policy);
+#if NINFER_TARGET_V100
+    if (weight.layout == QuantLayout::VoltaQpn) {
+        launch_q4_volta_qpn_projection(x, weight, out, stream);
+        return;
+    }
+#endif
+    launch(x, weight, out, stream);
 }
 } // namespace ninfer::ops::detail

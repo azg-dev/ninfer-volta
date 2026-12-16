@@ -7,8 +7,27 @@ namespace ninfer::test {
 inline void pack_volta_weight(quantized_weight::PackedWeight& weight) {
     auto original = weight.payload;
     const int n = weight.weight.n, k = weight.weight.k;
-    const bool nv   = weight.weight.qtype == QType::NVFP4;
     const auto base = weight.scale_plane_offset;
+    if (weight.weight.qtype == QType::Q4_G64_FP16) {
+        const int groups = k / 64;
+        for (int row = 0; row < n; ++row) {
+            const int tile = row / 32;
+            const int lane = row % 32 / 8 * 4 + row % 4 + row % 8 / 4 * 16;
+            for (int g = 0; g < groups; ++g) {
+                const auto src_code = (std::size_t(row) * groups + g) * 32;
+                const auto dst_h0   = ((std::size_t(tile) * groups + g) * 64 + lane) * 16;
+                const auto dst_h1   = ((std::size_t(tile) * groups + g) * 64 + 32 + lane) * 16;
+                std::copy_n(original.data() + src_code, 16, weight.payload.data() + dst_h0);
+                std::copy_n(original.data() + src_code + 16, 16, weight.payload.data() + dst_h1);
+                const auto src_sc = base + (std::size_t(row) * groups + g) * 2;
+                const auto dst_sc = base + ((std::size_t(tile) * groups + g) * 32 + lane) * 2;
+                std::copy_n(original.data() + src_sc, 2, weight.payload.data() + dst_sc);
+            }
+        }
+        weight.weight.layout = QuantLayout::VoltaQpn;
+        return;
+    }
+    const bool nv = weight.weight.qtype == QType::NVFP4;
     for (int row = 0; row < n; ++row)
         for (int group = 0; group < k / 16; ++group) {
             const int lane      = row % 32 / 8 * 4 + row % 4 + row % 8 / 4 * 16;
