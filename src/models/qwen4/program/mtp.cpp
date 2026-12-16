@@ -275,8 +275,12 @@ void RankProgramImpl::align_packed_mtp() {
     }
     const auto history =
         main.split() && total ? policy.partition(total, rank) : TokenPartition(std::max(1, total));
+    auto aligned_scope = resources.workspace.scope();
     Tensor aligned;
-    if (total) aligned = device_tensor(*buffers.prefill_aligned).slice(1, 0, history.count);
+    if (total)
+        aligned = resources.workspace.alloc(
+            DType::BF16,
+            {dimension(parameters.profile->config.text.residual_width()), history.count});
 
     // Main columns used for causal pairs and segment-final States are disjoint. Both ranks
     // derive the same ordered transfer list, including when MTP history is replicated.

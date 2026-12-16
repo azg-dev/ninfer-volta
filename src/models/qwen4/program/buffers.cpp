@@ -193,10 +193,6 @@ BufferLayout plan_buffers(LayoutBuilder& b, const Config& c, const EngineOptions
         out.packed_main = packed(device_ple);
         if (c.mtp) out.packed_history = packed(false);
         out.prefill_sampled_hidden = tensor(DType::BF16, {hidden, batch}, "prefill sampled hidden");
-        if (c.mtp)
-            out.prefill_aligned =
-                tensor(DType::BF16, {channels, sequence.local_capacity(dimension(chunk))},
-                       "packed MTP conditioning");
     }
     if (out.speculative) {
         auto& spec      = *out.speculative;

@@ -52,9 +52,10 @@ std::size_t ragged_workspace_capacity(int qk_heads, int value_heads, int max_tok
         return 0;
     std::size_t peak =
         recurrence_workspace_layout(qk_heads, value_heads, max_direct_tokens).total_bytes;
-    if (peak && chunked::chunk_count(max_direct_tokens) >= cap) return peak;
     const int min_multi = std::max(min_segments, 2);
     if (max_segments < min_multi || max_tokens < min_multi) return peak;
+    if (peak && chunked::chunk_count(max_direct_tokens) >= cap)
+        return std::max(peak, bytes(cap, std::min(max_segments, cap)));
 
     // For C chunked segments, reserve first tokens for each, plus one token for each
     // required short segment. The minimum feasible total segment count is max(C,min_multi).

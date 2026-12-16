@@ -293,8 +293,8 @@ void for_each_chunk_window(const RaggedSequenceView& seq, gdn::RaggedSegments se
 }
 
 void launch_chunk_window(const gdn::RecurrenceOperands& args, const RaggedSequenceView& seq,
-                         const chunked::PackedChunks& window, int longest, chunked::QkChunk* qk,
-                         chunked::ControlChunk* control, bool normalize_qk,
+                         const chunked::PackedChunks& window, int longest, MemorySpan backing,
+                         chunked::QkChunk* qk, chunked::ControlChunk* control, bool normalize_qk,
                          CudaExecutionView execution) {
     const auto stream = execution.stream();
     const int tile    = gdn::select_ragged_value_tile(args.qk_heads, args.value_heads, longest,
@@ -317,6 +317,20 @@ void launch_chunk_window(const gdn::RecurrenceOperands& args, const RaggedSequen
         local.tokens = longest;
         local.source_offset += s;
         local.destination_offset += s;
+#if NINFER_TARGET_V100
+        if (local.tokens >= gdn::v100::kMinChunk64Tokens) {
+            const auto l64 =
+                gdn::v100::chunk64_workspace_layout(local.qk_heads, local.value_heads, local.tokens);
+            auto* qk64 = static_cast<gdn::v100::QkChunk64*>(l64.qk.bind(backing).data);
+            auto* ct64 = static_cast<gdn::v100::ControlChunk64*>(l64.control.bind(backing).data);
+            auto* fb64 =
+                static_cast<gdn::v100::ControlFallback64*>(l64.fallback.bind(backing).data);
+            gdn::v100::launch_chunk64(local, qk64, ct64, fb64, normalize_qk, stream);
+            return;
+        }
+#else
+        (void)backing;
+#endif
         chunked::launch_prepare(local, qk, control, normalize_qk, stream);
         chunked::launch_recurrence(local, qk, control, tile, stream);
     } else {
@@ -427,28 +441,47 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     }
     const int cap       = gdn::max_packed_window_chunks(geometry.qk_heads, h);
     const bool windowed = packed.chunked_segments >= 2 && packed.total_chunks > cap;
-    int peak_chunks = packed.total_chunks, peak_segments = packed.chunked_segments;
+    int peak_chunks = 0, peak_segments = 0;
+    std::size_t bt64_bytes = 0;
+    const auto account_window = [&](int win_chunks, int win_segments, int win_longest) {
+#if NINFER_TARGET_V100
+        if (win_segments == 1 && win_longest >= gdn::v100::kMinChunk64Tokens) {
+            bt64_bytes = std::max(
+                bt64_bytes,
+                gdn::v100::chunk64_workspace_layout(geometry.qk_heads, h, win_longest).total_bytes);
+            return;
+        }
+#else
+        (void)win_longest;
+#endif
+        peak_chunks   = std::max(peak_chunks, win_chunks);
+        peak_segments = std::max(peak_segments, win_segments);
+    };
     if (windowed) {
-        peak_chunks   = 0;
-        peak_segments = 0;
         for_each_chunk_window(seq, packed.segments, first, cap,
-                              [&](const chunked::PackedChunks& window, int) {
-                                  peak_chunks   = std::max(peak_chunks, window.total_chunks);
-                                  peak_segments = std::max(peak_segments, window.chunked_segments);
+                              [&](const chunked::PackedChunks& window, int win_longest) {
+                                  account_window(window.total_chunks, window.chunked_segments,
+                                                 win_longest);
                               });
+    } else {
+        account_window(packed.total_chunks, packed.chunked_segments, longest);
     }
     const auto layout =
-        chunked::packed_workspace_layout(geometry.qk_heads, h, peak_chunks, peak_segments);
+        peak_chunks ? chunked::packed_workspace_layout(geometry.qk_heads, h, peak_chunks,
+                                                       peak_segments)
+                    : chunked::WorkspaceLayout{};
     auto scope         = ws.scope();
-    const auto backing = ws.alloc_bytes(layout.total_bytes);
+    const auto backing = ws.alloc_bytes(std::max(layout.total_bytes, bt64_bytes));
     check_workspace(backing);
     if (layout.index.bytes)
         packed.device_index =
             static_cast<chunked::ChunkIndexEntry*>(layout.index.bind(backing).data);
-    auto* qk             = static_cast<chunked::QkChunk*>(layout.qk.bind(backing).data);
-    auto* control        = static_cast<chunked::ControlChunk*>(layout.control.bind(backing).data);
+    auto* qk = peak_chunks ? static_cast<chunked::QkChunk*>(layout.qk.bind(backing).data) : nullptr;
+    auto* control =
+        peak_chunks ? static_cast<chunked::ControlChunk*>(layout.control.bind(backing).data)
+                    : nullptr;
     const bool has_short = packed.chunked_segments != segments;
-    if (has_short && !windowed && segments <= chunked::kInlineSeqs &&
+    if (peak_chunks && has_short && !windowed && segments <= chunked::kInlineSeqs &&
         chunked::launch_mixed_prepare(args, packed, qk, control, normalize_qk, stream)) {
         const int tile =
             gdn::select_ragged_value_tile(geometry.qk_heads, h, longest, packed.chunked_segments,
@@ -467,11 +500,12 @@ void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Te
     if (windowed) {
         for_each_chunk_window(seq, packed.segments, first, cap,
                               [&](const chunked::PackedChunks& window, int longest_in_window) {
-                                  launch_chunk_window(args, seq, window, longest_in_window, qk,
-                                                      control, normalize_qk, execution);
+                                  launch_chunk_window(args, seq, window, longest_in_window, backing,
+                                                      qk, control, normalize_qk, execution);
                               });
     } else {
-        launch_chunk_window(args, seq, packed, longest, qk, control, normalize_qk, execution);
+        launch_chunk_window(args, seq, packed, longest, backing, qk, control, normalize_qk,
+                            execution);
     }
     if (has_short && !packed.device_index)
         gdn::launch_recurrent_ragged(args, packed.segments, normalize_qk, first, nullptr, stream);

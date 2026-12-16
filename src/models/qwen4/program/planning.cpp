@@ -86,7 +86,9 @@ EngineOptions options(const execution::ModelProfile& profile, const EngineOption
         (o.max_concurrency != 1 || o.enable_vision ||
          o.speculative.backend != SpeculativeBackend::None || o.speculative.lookup_ngram != 0))
         throw std::invalid_argument("scoring requires normalized single-lane text options");
-    if (!o.prefill_chunk) o.prefill_chunk = profile.config.text.is_moe() ? 4096 : 1024;
+    if (!o.prefill_chunk)
+        o.prefill_chunk =
+            profile.config.text.is_moe() ? (NINFER_TARGET_V100 ? 8192 : 4096) : 1024;
     if (o.prefill_chunk % 128)
         throw std::invalid_argument("prefill chunk must be a multiple of 128");
     o.prefill_chunk = std::min(o.prefill_chunk, o.max_context);

@@ -11,6 +11,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
+#include <stdexcept>
 
 namespace ninfer::ops::detail::gated_delta_net::v100 {
 
@@ -58,7 +60,7 @@ static_assert(sizeof(ControlFallback64) == 20480);
 static_assert(sizeof(ControlFallback64) % 256 == 0);
 
 __host__ __device__ inline int chunk64_count(int tokens) {
-    return common::div_up(tokens, kChunkSize64);
+    return (tokens - 1) / kChunkSize64 + 1;
 }
 
 inline int chunk64_window_chunks(int tokens) {
@@ -73,6 +75,13 @@ struct Chunk64WorkspaceLayout {
 };
 
 inline Chunk64WorkspaceLayout chunk64_workspace_layout(int qk_heads, int value_heads, int tokens) {
+    const std::size_t total_chunks = static_cast<std::size_t>(chunk64_count(tokens));
+    const std::size_t per_chunk_head =
+        sizeof(ControlChunk64) + sizeof(ControlFallback64) + sizeof(QkChunk64);
+    if (static_cast<std::size_t>(value_heads) >
+        std::numeric_limits<std::size_t>::max() / per_chunk_head / std::max<std::size_t>(1, total_chunks)) {
+        throw std::overflow_error("GDN V100 BT=64 workspace size overflow");
+    }
     const int chunks = chunk64_window_chunks(tokens);
     LayoutBuilder builder;
     Chunk64WorkspaceLayout layout{};

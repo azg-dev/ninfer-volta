@@ -75,19 +75,38 @@ std::size_t body(const ModelProfile& p, const EngineOptions& options, int first,
         {
             auto scope = a.scope();
             if (const auto* g = std::get_if<GdnProfile>(&layer.mixer)) {
-                (void)workspace::gdn(a, p.local.gdn, columns, prefill);
                 if (prefill) {
-                    scratch(ops::gdn_control_proj_workspace_capacity_bytes(g->control, minimum,
-                                                                           columns));
-                    scratch(ops::linear_split_workspace_capacity_bytes(g->input, g->input_rows,
-                                                                       first, last));
-                    const auto kh = dimension(p.local.gdn.key_heads);
-                    const auto vh = dimension(p.local.gdn.value_heads);
-                    scratch(ragged ? ops::gated_delta_net_ragged_workspace_capacity_bytes(
-                                         kh, vh, 1, last, 1, options.max_concurrency)
-                                   : ops::gated_delta_net_workspace_capacity_bytes(kh, vh, first,
-                                                                                   last));
+                    const auto kd = dimension(p.local.gdn.key_dim),
+                               vd = dimension(p.local.gdn.value_dim);
+                    const auto kh = dimension(p.local.gdn.key_heads),
+                               vh = dimension(p.local.gdn.value_heads);
+                    const auto vw = dimension(p.local.gdn.value_width());
+                    (void)a.alloc(DType::BF16, {vw, columns});
+                    (void)a.alloc(DType::BF16, {vw, columns});
+                    {
+                        auto inner = a.scope();
+                        (void)a.alloc(DType::FP32, {vh, columns});
+                        (void)a.alloc(DType::FP32, {vh, columns});
+                        scratch(ops::gdn_control_proj_workspace_capacity_bytes(g->control, minimum,
+                                                                               columns));
+                        (void)a.alloc(DType::BF16, {kd, kh, columns});
+                        (void)a.alloc(DType::BF16, {kd, kh, columns});
+                        (void)a.alloc(DType::BF16, {vd, vh, columns});
+                        {
+                            auto conv_scope = a.scope();
+                            (void)a.alloc(DType::BF16,
+                                          {dimension(p.local.gdn.conv_channels()), columns});
+                            scratch(ops::linear_split_workspace_capacity_bytes(
+                                g->input, g->input_rows, first, last));
+                        }
+                        scratch(ragged ? ops::gated_delta_net_ragged_workspace_capacity_bytes(
+                                             kh, vh, 1, last, 1, options.max_concurrency)
+                                       : ops::gated_delta_net_workspace_capacity_bytes(kh, vh,
+                                                                                       first,
+                                                                                       last));
+                    }
                 } else {
+                    (void)workspace::gdn(a, p.local.gdn, columns, false);
                     scratch(ops::gdn_input_proj_conv_control_workspace_capacity_bytes(
                         g->input, g->control, batch, first, last));
                 }
@@ -154,6 +173,9 @@ std::size_t history(const ModelProfile& p, int first, int last, int batch, bool 
     const TokenPartition partition(columns, partitioned ? p.local.size : 1,
                                    partitioned ? p.local.rank : 0);
     const int local_minimum = TokenPartition(minimum, partition.ranks, partition.rank).count;
+    if (ragged_segments)
+        (void)a.alloc(DType::BF16,
+                      {dimension(p.config.text.residual_width()), partition.count});
     (void)workspace::history_roots(a, p.config.text, partition.count, partition.padded);
     const auto scratch = [&](std::size_t bytes) {
         auto scope = a.scope();

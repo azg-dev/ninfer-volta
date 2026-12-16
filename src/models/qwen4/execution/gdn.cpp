@@ -22,39 +22,61 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
     const auto m         = batch.tokens * batch.batch;
     const auto* sequence = std::get_if<SequenceState>(&update);
     const auto* packed   = std::get_if<PackedPrefillState>(&update);
-    auto b               = workspace::gdn(arena, c, m, sequence_update(update));
+    Tensor z_buf, recurrent_buf;
     if (sequence || packed) {
+        z_buf         = arena.alloc(DType::BF16, {vw, m});
+        recurrent_buf = arena.alloc(DType::BF16, {vw, m});
         {
-            auto scratch = arena.scope();
-            ops::gdn_control_proj(input, p.control, p.a_log, p.dt_bias, {b.g, b.beta}, arena, cuda);
-        }
-        {
-            auto scratch = arena.scope();
-            const std::array outputs{b.qkv, b.z};
-            ops::linear_split(input, p.input, outputs, arena, cuda);
-        }
-        auto q         = b.query.view({kw, m});
-        auto k         = b.key.view({kw, m});
-        auto v         = b.value.view({vw, m});
-        auto recurrent = b.recurrent.view({vd, vh, m});
-        auto scratch   = arena.scope();
-        if (packed) {
-            const auto before = states.layer_view(layer, batch.source_offsets);
-            const auto after  = states.layer_view(layer, batch.destination_offsets);
-            ops::causal_conv1d_silu_split(b.qkv, p.convolution, packed->ragged, before.conv,
-                                          after.conv, q, k, v, cuda);
-            ops::gated_delta_net(b.query, b.key, b.value, b.g, b.beta, scale, true, packed->ragged,
-                                 arena, before.recurrent, after.recurrent, recurrent, cuda);
-        } else {
-            auto before = states.conv_tensor(layer, sequence->source);
-            auto after  = states.conv_tensor(layer, sequence->destination);
-            ops::causal_conv1d_silu_split(b.qkv, p.convolution, before, after, q, k, v, cuda);
-            auto initial = states.recurrent_tensor(layer, sequence->source);
-            auto final   = states.recurrent_tensor(layer, sequence->destination);
-            ops::gated_delta_net(b.query, b.key, b.value, b.g, b.beta, scale, true, arena, initial,
-                                 final, recurrent, cuda);
+            auto inner = arena.scope();
+            auto g     = arena.alloc(DType::FP32, {vh, m});
+            auto beta  = arena.alloc(DType::FP32, {vh, m});
+            {
+                auto scratch = arena.scope();
+                ops::gdn_control_proj(input, p.control, p.a_log, p.dt_bias, {g, beta}, arena, cuda);
+            }
+            auto query = arena.alloc(DType::BF16, {kd, kh, m});
+            auto key   = arena.alloc(DType::BF16, {kd, kh, m});
+            auto value = arena.alloc(DType::BF16, {vd, vh, m});
+            auto q     = query.view({kw, m});
+            auto k     = key.view({kw, m});
+            auto v     = value.view({vw, m});
+            {
+                auto conv_scope = arena.scope();
+                auto qkv        = arena.alloc(DType::BF16, {dimension(c.conv_channels()), m});
+                {
+                    auto scratch = arena.scope();
+                    const std::array outputs{qkv, z_buf};
+                    ops::linear_split(input, p.input, outputs, arena, cuda);
+                }
+                if (packed) {
+                    const auto before = states.layer_view(layer, batch.source_offsets);
+                    const auto after  = states.layer_view(layer, batch.destination_offsets);
+                    ops::causal_conv1d_silu_split(qkv, p.convolution, packed->ragged, before.conv,
+                                                  after.conv, q, k, v, cuda);
+                } else {
+                    auto before = states.conv_tensor(layer, sequence->source);
+                    auto after  = states.conv_tensor(layer, sequence->destination);
+                    ops::causal_conv1d_silu_split(qkv, p.convolution, before, after, q, k, v, cuda);
+                }
+            }
+            auto recurrent = recurrent_buf.view({vd, vh, m});
+            auto scratch   = arena.scope();
+            if (packed) {
+                const auto before = states.layer_view(layer, batch.source_offsets);
+                const auto after  = states.layer_view(layer, batch.destination_offsets);
+                ops::gated_delta_net(query, key, value, g, beta, scale, true, packed->ragged, arena,
+                                     before.recurrent, after.recurrent, recurrent, cuda);
+            } else {
+                auto initial = states.recurrent_tensor(layer, sequence->source);
+                auto final   = states.recurrent_tensor(layer, sequence->destination);
+                ops::gated_delta_net(query, key, value, g, beta, scale, true, arena, initial, final,
+                                     recurrent, cuda);
+            }
         }
     } else if (const auto* record = std::get_if<VerifyRecords>(&update)) {
+        auto b             = workspace::gdn(arena, c, m, false);
+        z_buf              = b.z;
+        recurrent_buf      = b.recurrent;
         auto state         = states.layer_view(layer, batch.source_offsets);
         const auto records = record->gdn.layer(layer, batch.batch);
         const auto t       = batch.tokens;
@@ -76,12 +98,15 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
             q, k, v, b.g.view({vh, t, batch.batch}), b.beta.view({vh, t, batch.batch}), scale,
             state.recurrent, batch.valid_columns, records.recurrence, recurrent, cuda);
     } else {
-        auto before = states.layer_view(layer, batch.source_offsets);
-        auto after  = states.layer_view(layer, batch.destination_offsets);
-        auto q      = b.query.view({kd, kh, 1, batch.batch});
-        auto k      = b.key.view({kd, kh, 1, batch.batch});
-        auto v      = b.value.view({vd, vh, 1, batch.batch});
-        auto z      = b.z.view({vw, 1, batch.batch});
+        auto b        = workspace::gdn(arena, c, m, false);
+        z_buf         = b.z;
+        recurrent_buf = b.recurrent;
+        auto before   = states.layer_view(layer, batch.source_offsets);
+        auto after    = states.layer_view(layer, batch.destination_offsets);
+        auto q        = b.query.view({kd, kh, 1, batch.batch});
+        auto k        = b.key.view({kd, kh, 1, batch.batch});
+        auto v        = b.value.view({vd, vh, 1, batch.batch});
+        auto z        = b.z.view({vw, 1, batch.batch});
         {
             auto scratch = arena.scope();
             ops::gdn_input_proj_conv_control(
@@ -99,8 +124,9 @@ void gdn(const Tensor& input, const GdnConfig& c, const GdnParameters& p, const 
     const auto gate_type = c.output_gate_type == GdnOutputGate::Sigmoid
                                ? ops::GatedRmsNormGate::Sigmoid
                                : ops::GatedRmsNormGate::SiLU;
-    ops::gated_rmsnorm_linear(b.recurrent.view({vd, vh, m}), p.norm, b.z.view({vd, vh, m}), epsilon,
-                              gate_type, p.output.weight, output, p.output.policy, arena, cuda);
+    ops::gated_rmsnorm_linear(recurrent_buf.view({vd, vh, m}), p.norm, z_buf.view({vd, vh, m}),
+                              epsilon, gate_type, p.output.weight, output, p.output.policy, arena,
+                              cuda);
 }
 
 } // namespace ninfer::models::qwen4::execution

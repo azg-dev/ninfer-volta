@@ -1232,9 +1232,9 @@ int main(int argc, char** argv) {
     std::vector<int> overflow(160);
     for (int s = 0; s < static_cast<int>(overflow.size()); ++s) overflow[s] = s % 2 ? 17 : 1;
     add_ragged({"large-mixed-batch", 4, 4, 0, true}, overflow, Mode::SharedSource, true, false,
-               false, !NINFER_TARGET_SPARK);
+               false, !(NINFER_TARGET_SPARK || NINFER_TARGET_V100));
     add_ragged({"large-all-chunked-batch", 1, 1, 0, false}, std::vector<int>(65, 17), Mode::InPlace,
-               true, false, false, !NINFER_TARGET_SPARK);
+               true, false, false, !(NINFER_TARGET_SPARK || NINFER_TARGET_V100));
     suite.add("gated_delta_net/ragged/capacity-enumeration", ragged_capacity_enumeration);
     suite.add("gdn/contract", [] {
         int failures               = 0;

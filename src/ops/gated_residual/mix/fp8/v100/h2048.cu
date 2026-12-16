@@ -2546,10 +2546,11 @@ std::size_t fused_capacity_v100_h2048(LinearPolicy down, LinearPolicy up, bool i
         if (last >= kCublasPrefillMinM) {
             cap = std::max(cap, prefill_capacity_v100(last, true));
         }
+        const int leg_hi = std::min(last, kCublasPrefillMinM - 1);
+        const int leg_lo = std::min(std::max(first, kFusedHmmaBatchedMaxM + 1), leg_hi);
         WorkspaceLayoutBuilder layout;
-        (void)layout.alloc(DType::BF16, {kWidth, kStreams, last});
-        (void)layout.alloc_bytes(
-            legacy_capacity_v100(std::max(first, kFusedHmmaBatchedMaxM + 1), last), 256);
+        (void)layout.alloc(DType::BF16, {kWidth, kStreams, leg_hi});
+        (void)layout.alloc_bytes(legacy_capacity_v100(leg_lo, leg_hi), 256);
         cap = std::max(cap, layout.peak_bytes(1));
     }
     return cap;
@@ -2667,14 +2668,29 @@ void fused_launch_v100_h2048(Weights w, hc::Operands o, Tensor& x, Tensor* j, Me
         return;
     }
 
-    auto z       = arena.alloc(DType::BF16, {kWidth, kStreams, m});
-    o.normalized = z.data;
-    hc::launch_norm_combine(o.injection ? hc::Form::CombineNorm : hc::Form::AddNorm, o, e);
-    const auto legacy_mem = arena.alloc_bytes(legacy_capacity_v100(m, m), 256);
-    MemoryArena local(legacy_mem);
-    launch_v100_h2048_legacy(w, static_cast<const __nv_bfloat16*>(z.data),
-                             static_cast<__nv_bfloat16*>(x.data),
-                             j ? static_cast<float*>(j->data) : nullptr, m, local, stream);
+    constexpr int kMaxLegacy = kCublasPrefillMinM - 1;
+    auto* x_dst              = static_cast<__nv_bfloat16*>(x.data);
+    auto* j_dst              = j ? static_cast<float*>(j->data) : nullptr;
+    for (int off = 0; off < m; off += kMaxLegacy) {
+        const int n        = std::min(kMaxLegacy, m - off);
+        auto slice_scope   = arena.scope();
+        auto z             = arena.alloc(DType::BF16, {kWidth, kStreams, n});
+        hc::Operands sub   = o;
+        sub.input          = static_cast<const __nv_bfloat16*>(o.input) + std::int64_t(off) * kTotal;
+        sub.block          = static_cast<const __nv_bfloat16*>(o.block) + std::int64_t(off) * kWidth;
+        if (sub.injection)
+            sub.injection  = static_cast<const float*>(o.injection) + std::int64_t(off) * kStreams;
+        sub.residual       = static_cast<__nv_bfloat16*>(o.residual) + std::int64_t(off) * kTotal;
+        sub.normalized     = z.data;
+        sub.columns        = n;
+        hc::launch_norm_combine(o.injection ? hc::Form::CombineNorm : hc::Form::AddNorm, sub, e);
+        const auto legacy_mem = arena.alloc_bytes(legacy_capacity_v100(n, n), 256);
+        MemoryArena local(legacy_mem);
+        launch_v100_h2048_legacy(w, static_cast<const __nv_bfloat16*>(z.data),
+                                 x_dst + std::int64_t(off) * kWidth,
+                                 j_dst ? j_dst + std::int64_t(off) * kStreams : nullptr, n, local,
+                                 stream);
+    }
 }
 
 constexpr FusedImplementation kV100FusedH2048{fused_capacity_v100_h2048, fused_launch_v100_h2048};

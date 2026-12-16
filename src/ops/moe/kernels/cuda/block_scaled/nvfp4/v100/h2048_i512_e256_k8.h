@@ -18,7 +18,7 @@ namespace grouped = block_scaled::clamped;
 inline constexpr int kDecode        = 1;
 inline constexpr int kSingleBlock   = 64;
 inline constexpr int kDecodeGrouped = 64;
-inline constexpr int kSliceTokens   = 4096;
+inline constexpr int kSliceTokens   = 8192;
 
 inline constexpr std::array kAllocationBoundaries{kDecode + 1, kDecodeGrouped, kDecodeGrouped + 1,
                                                   128,         512,            513,
