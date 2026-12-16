@@ -252,9 +252,14 @@ CausalSlicePlan causal_slice_plan(AttentionHeadGeometry g, KvCacheStorage storag
             true, select_k8v4_kv_write);
     case KvCacheStorage::Int4Group32:
 #if NINFER_TARGET_V100
-        return quantized_slice_plan(
+    {
+        auto sp = quantized_slice_plan(
             select_int4_kv_causal_plan(g.query_heads, width, rows, bucket, sms), g.kv_heads, append,
             false, select_int4_kv_write);
+        // Volta Flash INT4 sizes gather/mask/scratch from bucket visible capacity.
+        if (sp.visible == 0) sp.visible = int(context_bucket_tokens(bucket));
+        return sp;
+    }
 #else
         break;
 #endif
@@ -341,8 +346,12 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
                                                    multiprocessor_count);
 #endif
 
-        return detail::k8v4_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
-                                               multiprocessor_count);
+        if (cache_storage == KvCacheStorage::Fp8KeyNvfp4Value)
+            return detail::k8v4_kv_workspace_bytes(q_heads, rows, first_width, last_width, bucket,
+                                                   multiprocessor_count);
+
+        throw std::invalid_argument(
+            "causal_softmax_attention workspace: unsupported KV cache storage");
     };
     std::size_t maximum = 0;
     buckets.for_each([&](ContextBucket bucket) {
@@ -418,8 +427,12 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         }
 #endif
 
-        detail::k8v4_kv_append_attention(q, k, v, positions, valid_columns, kv_table_rows, scale,
-                                         cache, bucket, workspace, out, execution);
+        if (cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
+            detail::k8v4_kv_append_attention(q, k, v, positions, valid_columns, kv_table_rows,
+                                             scale, cache, bucket, workspace, out, execution);
+            return;
+        }
+        throw std::invalid_argument("causal_softmax_attention: unsupported KV cache storage");
     };
     // The merge launch places W*B in grid.z. Slice physical rows without changing validity.
     const int rows_per_launch = detail::causal_rows_per_launch(batch, width);
@@ -478,7 +491,12 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     }
 #endif
 
-    detail::k8v4_kv_cached_attention(q, positions, scale, cache, bucket, workspace, out, execution);
+    if (cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
+        detail::k8v4_kv_cached_attention(q, positions, scale, cache, bucket, workspace, out,
+                                         execution);
+        return;
+    }
+    throw std::invalid_argument("causal_softmax_attention_cached: unsupported KV cache storage");
 }
 
 } // namespace ninfer::ops

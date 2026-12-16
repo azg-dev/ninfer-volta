@@ -89,14 +89,26 @@ void int4_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                                                            execution.multiprocessor_count());
     kv::launch_paged_write(select_int4_kv_write(k.ne[1], k.ne[2], k.ne[3]), k, v, positions, valid,
                            rows, cache, stream);
-    const auto p =
-        make_causal_operands(q, positions, out, scale, int(context_bucket_tokens(bucket)));
-    const auto view =
-        make_quantized_causal_cache_view<Int4KvCacheView<false>>(cache, &valid, &rows);
-    if (plan.family == Int4KvFamily::Tiled)
-        volta_flash_i4_attention(p, view, workspace, execution.multiprocessor_count(), stream);
-    else
+    if (plan.family == Int4KvFamily::Tiled) {
+        for (int b = 0; b < q.ne[3]; ++b) {
+            const Tensor qb   = q.slice(3, b, 1);
+            const Tensor posb = positions.slice(1, b, 1);
+            Tensor outb       = out.slice(3, b, 1);
+            const Tensor vb   = valid.data ? valid.slice(0, b, 1) : Tensor{};
+            const Tensor rb   = rows.data ? rows.slice(0, b, 1) : Tensor{};
+            const auto pb =
+                make_causal_operands(qb, posb, outb, scale, int(context_bucket_tokens(bucket)));
+            const auto viewb = make_quantized_causal_cache_view<Int4KvCacheView<false>>(
+                cache, vb.data ? &vb : nullptr, rb.data ? &rb : nullptr);
+            volta_flash_i4_attention(pb, viewb, workspace, execution.multiprocessor_count(), stream);
+        }
+    } else {
+        const auto p =
+            make_causal_operands(q, positions, out, scale, int(context_bucket_tokens(bucket)));
+        const auto view =
+            make_quantized_causal_cache_view<Int4KvCacheView<false>>(cache, &valid, &rows);
         execute_volta_direct_i4(p, view, plan, workspace, stream);
+    }
 }
 
 void int4_kv_cached_attention(const Tensor& q, const Tensor& positions, float scale,

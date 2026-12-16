@@ -35,7 +35,7 @@ struct Storage {
     std::uint16_t* x_fp16          = nullptr;
     float* x_scale                 = nullptr;
     std::uint8_t* x_fallback       = nullptr;
-    float* product_fp32            = nullptr;
+    double* product_fp64           = nullptr;
     std::uint16_t* product_fp16    = nullptr;
     float* product_scale           = nullptr;
     unsigned* product_any_fb       = nullptr;
@@ -101,7 +101,8 @@ Storage allocate(Arena& arena, const SwiGLUProfile&, const SwiGLUProfile* shared
     s.x_fallback = static_cast<std::uint8_t*>(arena.alloc_bytes(std::size_t(tokens), 256).data);
 
     if (tokens <= kDecodeGrouped) {
-        s.product_fp32 = static_cast<float*>(arena.alloc(DType::FP32, {I, assignments}, 256).data);
+        s.product_fp64 = static_cast<double*>(
+            arena.alloc_bytes(std::size_t(I) * assignments * sizeof(double), 256).data);
     }
     s.product_fp16 =
         static_cast<std::uint16_t*>(arena.alloc(DType::FP16, {I, assignments}, 256).data);

@@ -42,12 +42,26 @@ __global__ __launch_bounds__(256, 1) void indexer_mma_partition_v100(const __gri
     }
 }
 
+template <int Bytes, auto Kernel>
+int prepare_shared_for_context() {
+    static_assert(Bytes >= 0 && Bytes <= 99 * 1024);
+    if constexpr (Bytes > 0) {
+        cudaFuncAttributes attr{};
+        CUDA_CHECK(cudaFuncGetAttributes(&attr, Kernel));
+        if (attr.maxDynamicSharedSizeBytes < Bytes) {
+            CUDA_CHECK(
+                cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+        }
+    }
+    return Bytes;
+}
+
 template <int Tile, bool Vector, class Arguments>
 void launch_score(Arguments a, IndexerWindowPlan plan, cudaStream_t stream) {
     constexpr int threads = Tile >= 64 ? 512 : Tile >= 16 ? 256 : 128;
     constexpr auto kernel = indexer_score_v100_hmma_kernel<Tile, Vector, Arguments>;
     constexpr int bytes   = static_cast<int>(kIndexerV100HmmaSmemBytes<Tile>);
-    const int shared      = common::prepare_shared<bytes, kernel, true>();
+    const int shared      = prepare_shared_for_context<bytes, kernel>();
     kernel<<<plan.score_workers, threads, shared, stream>>>(a);
 }
 
@@ -73,7 +87,7 @@ void launch_scoring_window(Arguments a, IndexerPlan plan, IndexerWindowPlan wind
         constexpr auto kernel = indexer_mma_partition_v100<Vector, Arguments>;
         constexpr int bytes   = 4 * kIndexerPartition * sizeof(float) +
                                 static_cast<int>(kIndexerV100HmmaSmemBytes<4>);
-        const int shared = common::prepare_shared<bytes, kernel, true>();
+        const int shared = prepare_shared_for_context<bytes, kernel>();
         const int splits  = plan.patch_nodes ? 2 : 1;
         const int per_row = (a.width + 3) / 4;
         const int groups  = per_row * a.batch;

@@ -1184,6 +1184,299 @@ int ragged_capacity_enumeration() {
 
 } // namespace
 
+#if NINFER_TARGET_V100
+int test_chunk64_hardening() {
+    const auto execution = cuda_environment().context.execution_view();
+    constexpr float scale = 0.08838834764831845f; // 1 / sqrt(128)
+    int failures          = 0;
+
+    auto run_custom = [&](const std::string& label, const gdn_ref::Inputs& in, bool normalize_qk,
+                          DType state_dtype, bool unaligned_views) {
+        const int qkh = in.qk_heads, vh = in.value_heads, T = in.tokens;
+        const auto ref = gdn_ref::evaluate(in, static_cast<double>(scale), normalize_qk);
+        const std::size_t q_bytes = in.q.size() * 2;
+        const std::size_t v_bytes = in.v.size() * 2;
+        const std::size_t off     = unaligned_views ? 2u : 0u;
+        const auto dev = execution.device();
+        DeviceBuffer dq_raw(dev, q_bytes + off), dk_raw(dev, q_bytes + off),
+            dv_raw(dev, v_bytes + off), dout_raw(dev, v_bytes + off);
+        auto upload_bf = [&](DeviceBuffer& buf, const std::vector<float>& vals) {
+            const auto bits = bf16_bits(vals);
+            cuda_check(cudaMemcpy(static_cast<std::uint8_t*>(buf.data()) + off, bits.data(),
+                                  bits.size() * 2, cudaMemcpyHostToDevice),
+                       "upload bf16");
+        };
+        upload_bf(dq_raw, in.q);
+        upload_bf(dk_raw, in.k);
+        upload_bf(dv_raw, in.v);
+        dout_raw.fill(0xff);
+        auto dg    = to_device(in.g);
+        auto dbeta = to_device(in.beta);
+        GuardedDeviceBuffer dstate_in(in.state.size() * dtype_size(state_dtype));
+        GuardedDeviceBuffer dstate_out(in.state.size() * dtype_size(state_dtype));
+        upload_state(dstate_in, in.state, state_dtype);
+        dstate_out.fill(0xff);
+        Tensor q({static_cast<std::uint8_t*>(dq_raw.data()) + off, q_bytes, dev}, DType::BF16,
+                 {kStateDim, qkh, T});
+        Tensor k({static_cast<std::uint8_t*>(dk_raw.data()) + off, q_bytes, dev}, DType::BF16,
+                 {kStateDim, qkh, T});
+        Tensor v({static_cast<std::uint8_t*>(dv_raw.data()) + off, v_bytes, dev}, DType::BF16,
+                 {kStateDim, vh, T});
+        Tensor out({static_cast<std::uint8_t*>(dout_raw.data()) + off, v_bytes, dev}, DType::BF16,
+                   {kStateDim, vh, T});
+        Tensor g(dg.span(), DType::FP32, {vh, T});
+        Tensor beta(dbeta.span(), DType::FP32, {vh, T});
+        Tensor sin(dstate_in.span(), state_dtype, {kStateDim, kStateDim, vh});
+        Tensor sout(dstate_out.span(), state_dtype, {kStateDim, kStateDim, vh});
+        const std::size_t ws_bytes = ops::gated_delta_net_workspace_capacity_bytes(qkh, vh, T, T);
+        GuardedDeviceBuffer scratch(ws_bytes);
+        scratch.fill(0xff); // Poison workspace to catch any uninitialized fallback buffer reads!
+        MemoryArena ws(scratch.span());
+        ops::gated_delta_net(q, k, v, g, beta, scale, normalize_qk, ws, sin, sout, out, execution);
+        cuda_synchronize();
+        std::vector<std::uint16_t> out_bits(in.v.size());
+        cuda_check(cudaMemcpy(out_bits.data(), static_cast<std::uint8_t*>(dout_raw.data()) + off,
+                              v_bytes, cudaMemcpyDeviceToHost),
+                   "download bf16");
+        std::vector<double> got_out(in.v.size());
+        for (std::size_t i = 0; i < out_bits.size(); ++i) got_out[i] = bf16_to_f32(out_bits[i]);
+        const auto got_state = read_state(dstate_out.data(), in.state.size(), state_dtype);
+        failures += verify_heads(label + " out", got_out, ref.out, vh, T, false);
+        failures += verify_heads(label + " state", got_state, ref.final_state, vh, T, true,
+                                 state_dtype);
+    };
+
+    auto make_zero = [](int qkh, int vh, int T) {
+        gdn_ref::Inputs in;
+        in.head_dim    = kStateDim;
+        in.qk_heads    = qkh;
+        in.value_heads = vh;
+        in.tokens      = T;
+        in.q.assign(std::size_t(T) * qkh * kStateDim, 0.0f);
+        in.k.assign(std::size_t(T) * qkh * kStateDim, 0.0f);
+        in.v.assign(std::size_t(T) * vh * kStateDim, 0.0f);
+        in.g.assign(std::size_t(T) * vh, 0.0f);
+        in.beta.assign(std::size_t(T) * vh, 0.0f);
+        in.state.assign(std::size_t(vh) * kStateDim * kStateDim, 0.0f);
+        return in;
+    };
+
+    // B1 (P0): Ordinary solve matrix paired with V = 2^121 (RHS fails pow2_norm) with 0xff-poisoned workspace.
+    {
+        auto in       = make_zero(1, 2, 192);
+        in.q[0]       = 1.0f;
+        in.k[0]       = 1.0f;
+        in.beta[0]    = 0.5f;
+        in.v[0]       = std::ldexp(1.0f, 121);
+        in.q[kStateDim] = 1.0f;
+        in.k[kStateDim] = 0.5f;
+        in.beta[2]    = 0.5f;
+        in.v[2 * kStateDim] = std::ldexp(1.0f, 120);
+        run_custom("chunk64/b1-huge-v-poisoned-ws", in, false, DType::FP32, false);
+    }
+
+    // B3 (P1): Multi-window BF16 state (T=1281 > 1280) must keep FP32 carry state across windows.
+    {
+        const Case c{"b3-bf16-t1281", 1, 2, 1281, true};
+        auto in = make_inputs(c, 551281U, InputPattern::WeakDecay);
+        round_to_bf16(in.state);
+        run_custom("chunk64/b3-bf16-t1281", in, true, DType::BF16, false);
+    }
+
+    // B4 (P1): Phase 1 state contraction with rejected Q=2^-121 and S=2^120 (exact readout 0.5*scale).
+    {
+        auto in    = make_zero(1, 2, 192);
+        in.q[0]    = std::ldexp(1.0f, -121);
+        in.state[0] = std::ldexp(1.0f, 120);
+        run_custom("chunk64/b4-phase1-range-fallback", in, false, DType::FP32, false);
+    }
+
+    // B5 (P1): Mixed-magnitude R block (token 0: V=2^40, beta=0; token 1: V=1, beta=1, K=Q=e0).
+    {
+        auto in            = make_zero(1, 2, 192);
+        in.v[0]            = std::ldexp(1.0f, 40);
+        in.beta[0]         = 0.0f;
+        in.q[kStateDim]    = 1.0f;
+        in.k[kStateDim]    = 1.0f;
+        in.v[2 * kStateDim] = 1.0f;
+        in.beta[2]         = 1.0f;
+        run_custom("chunk64/b5-mixed-r-spread", in, false, DType::FP32, false);
+    }
+
+    // B4-P1: Combined power-of-2 exponent rescaling (Q=2^120, S=2^-100 -> exact 2^20 * scale, no intermediate Inf).
+    {
+        auto in     = make_zero(1, 2, 192);
+        in.q[0]     = std::ldexp(1.0f, 120);
+        in.state[0] = std::ldexp(1.0f, -100);
+        run_custom("chunk64/b4-combined-pow2-rescale", in, false, DType::FP32, false);
+    }
+
+    // B5-P1: Mixed-magnitude solve block (K0=Q0=e0, beta0=2^-40, V0=2^40*e0, beta1=1 -> unit state update).
+    {
+        auto in     = make_zero(1, 2, 192);
+        in.q[0]     = 1.0f;
+        in.k[0]     = 1.0f;
+        in.beta[0]  = std::ldexp(1.0f, -40);
+        in.v[0]     = std::ldexp(1.0f, 40);
+        in.beta[2]  = 1.0f;
+        run_custom("chunk64/b5-mixed-solve-spread", in, false, DType::FP32, false);
+    }
+
+    // GDN-P1: Large negative gate prefix cancellation (g0=-2^26, g1=-1 -> decay exp(-1) preserved).
+    {
+        auto in    = make_zero(1, 2, 192);
+        in.g[0]    = -std::ldexp(1.0f, 26);
+        in.g[2]    = -1.0f;
+        in.k[0]    = 1.0f;
+        in.v[0]    = 1.0f;
+        in.beta[0] = 1.0f;
+        in.q[kStateDim] = 1.0f;
+        run_custom("chunk64/gdn-large-neg-gate", in, false, DType::FP32, false);
+    }
+
+    // GDN-P1 #5a: Un-gated contraction 2^130 overflows FP32 before exp(-80) prefix rescues it (~2171.38).
+    {
+        auto in     = make_zero(1, 2, 192);
+        in.state[0] = std::ldexp(1.0f, 60);
+        in.q[0]     = std::ldexp(1.0f, 70);
+        in.g[0]     = -80.0f;
+        run_custom("chunk64/gdn-prefix-rescue-overflow", in, false, DType::FP32, false);
+    }
+
+    // GDN-P1 #5b: Chunk decay exp(-128) underflows FP32 0.0f while S0*exp(-128) remains finite (~0.11149).
+    {
+        auto in     = make_zero(1, 2, 192);
+        in.state[0] = std::ldexp(1.0f, 120);
+        for (int t = 0; t < 64; ++t) in.g[t * 2 + 0] = -2.0f;
+        in.q[64 * kStateDim + 0] = std::ldexp(1.0f, 65);
+        run_custom("chunk64/gdn-chunk-decay-underflow", in, false, DType::FP32, false);
+    }
+
+    // GDN-R4 P1-1: Gram matrix overflow before contraction (Q0=K0=2^64, V0=2^-120, beta0=1 -> state=2^-56, out=256/sqrt(128)).
+    {
+        auto in    = make_zero(1, 2, 192);
+        in.q[0]    = std::ldexp(1.0f, 64);
+        in.k[0]    = std::ldexp(1.0f, 64);
+        in.v[0]    = std::ldexp(1.0f, -120);
+        in.beta[0] = 1.0f;
+        run_custom("chunk64/gdn-gram-overflow", in, false, DType::FP32, false);
+    }
+
+    // GDN-R4 P1-2: Suffix decay underflow discards in-chunk delta (K0=beta0=1, V0=2^120, g1..63=-2, Q63=Q64=2^65 -> ~0.82383).
+    {
+        auto in    = make_zero(1, 2, 192);
+        in.k[0]    = 1.0f;
+        in.v[0]    = std::ldexp(1.0f, 120);
+        in.beta[0] = 1.0f;
+        for (int t = 1; t < 64; ++t) in.g[t * 2 + 0] = -2.0f;
+        in.q[63 * kStateDim + 0] = std::ldexp(1.0f, 65);
+        in.q[64 * kStateDim + 0] = std::ldexp(1.0f, 65);
+        run_custom("chunk64/gdn-suffix-underflow", in, false, DType::FP32, false);
+    }
+
+    // GDN-R5 P1-1: Suffix-weighted delta dv*sf underflows below g_span=80 (K0=2^60, V0=2^-56, beta0=1, g1=-70, Q64=2^100 -> ~0.71269).
+    {
+        auto in                  = make_zero(1, 2, 192);
+        in.k[0]                  = std::ldexp(1.0f, 60);
+        in.v[0]                  = std::ldexp(1.0f, -56);
+        in.beta[0]               = 1.0f;
+        in.g[1 * 2 + 0]          = -70.0f;
+        in.q[64 * kStateDim + 0] = std::ldexp(1.0f, 100);
+        run_custom("chunk64/gdn-dv-sf-underflow", in, false, DType::FP32, false);
+    }
+
+    // GDN-R5 P1-2: Finite Gram matrices with overflowing Q@S^T and correction cancelling (+Inf - Inf = 0.0).
+    {
+        auto in     = make_zero(1, 2, 192);
+        in.state[0] = std::ldexp(1.0f, 60);
+        in.q[0]     = std::ldexp(1.0f, 70);
+        in.k[0]     = 1.0f;
+        in.beta[0]  = 1.0f;
+        run_custom("chunk64/gdn-state-query-cancel-overflow", in, false, DType::FP32, false);
+    }
+
+    // GDN-R6 P1-1: Rejected Q (2^126) with unit-magnitude state (4 comps=1, K0=0.5, beta0=1, V0=0 -> exact 0).
+    {
+        auto in = make_zero(1, 2, 192);
+        for (int d = 0; d < 4; ++d) {
+            in.state[d] = 1.0f;
+            in.q[d]     = std::ldexp(1.0f, 126);
+            in.k[d]     = 0.5f;
+        }
+        in.beta[0] = 1.0f;
+        run_custom("chunk64/gdn-rejected-q-unit-state", in, false, DType::FP32, false);
+    }
+
+    // GDN-R6 P1-2: Within-chunk 16-token subblock output correction overflow (K0=K16=1, beta0=beta16=1, V0=2^60, Q16=2^70 -> 0).
+    {
+        auto in                  = make_zero(1, 2, 192);
+        in.k[0]                  = 1.0f;
+        in.k[16 * kStateDim + 0] = 1.0f;
+        in.beta[0]               = 1.0f;
+        in.beta[16 * 2 + 0]      = 1.0f;
+        in.v[0]                  = std::ldexp(1.0f, 60);
+        in.q[16 * kStateDim + 0] = std::ldexp(1.0f, 70);
+        run_custom("chunk64/gdn-subblock-output-overflow", in, false, DType::FP32, false);
+    }
+
+    // GDN-R7 P1-1: Combined Q/K/V magnitudes overflowing mqk*delta (K0=K16=2^50, beta0=1, beta16=2^-100, V0=2^10, Q16=2^70 -> 0).
+    {
+        auto in                  = make_zero(1, 2, 192);
+        in.k[0]                  = std::ldexp(1.0f, 50);
+        in.k[16 * kStateDim + 0] = std::ldexp(1.0f, 50);
+        in.beta[0]               = 1.0f;
+        in.beta[16 * 2 + 0]      = std::ldexp(1.0f, -100);
+        in.v[0]                  = std::ldexp(1.0f, 10);
+        in.q[16 * kStateDim + 0] = std::ldexp(1.0f, 70);
+        run_custom("chunk64/gdn-combined-qkv-mqk-delta-overflow", in, false, DType::FP32, false);
+    }
+
+    // GDN-R7 P2: Normalized B5 mixed-magnitude fallback coverage (ordinary gates, 2^40 spread forces non-seq fallback).
+    {
+        auto in             = make_zero(1, 2, 192);
+        in.q[0]             = 1.0f;
+        in.k[0]             = 1.0f;
+        in.v[0]             = std::ldexp(1.0f, 40);
+        in.beta[0]          = std::ldexp(1.0f, -40);
+        in.k[kStateDim]     = 1.0f;
+        in.v[2 * kStateDim] = 1.0f;
+        in.beta[2]          = 1.0f;
+        run_custom("chunk64/b5-normalized-mixed-fallback", in, true, DType::FP32, false);
+    }
+
+    // GDN-R8 P1: Solve coefficient T*beta underflow to zero (K0=1, V0=2^126, beta0=2^-126, K1=2^25, beta1=2^-50, Q1=1 -> state=0).
+    {
+        auto in        = make_zero(1, 2, 192);
+        in.k[0]        = 1.0f;
+        in.v[0]        = std::ldexp(1.0f, 126);
+        in.beta[0]     = std::ldexp(1.0f, -126);
+        in.k[kStateDim] = std::ldexp(1.0f, 25);
+        in.beta[2]     = std::ldexp(1.0f, -50);
+        in.q[kStateDim] = 1.0f;
+        run_custom("chunk64/gdn-solve-beta-underflow", in, false, DType::FP32, false);
+    }
+
+    // GDN-R9 P1-1: Delta contraction underflows FP32 (K0=2^60, V0=2^-60, beta0=2^-100, Q64=2^104 -> state=2^-100, out~1.41421).
+    {
+        auto in                  = make_zero(1, 2, 192);
+        in.k[0]                  = std::ldexp(1.0f, 60);
+        in.v[0]                  = std::ldexp(1.0f, -60);
+        in.beta[0]               = std::ldexp(1.0f, -100);
+        in.q[64 * kStateDim + 0] = std::ldexp(1.0f, 104);
+        run_custom("chunk64/gdn-delta-underflow", in, false, DType::FP32, false);
+    }
+
+    // B10 (P1): Misaligned 2-byte-offset BF16 views at T=192.
+    {
+        const Case c{"b10-unaligned", 1, 2, 192, true};
+        auto in = make_inputs(c, 55192U, InputPattern::Ordinary);
+        run_custom("chunk64/b10-unaligned-bf16", in, true, DType::FP32, true);
+    }
+
+    return failures;
+}
+#endif // NINFER_TARGET_V100
+
 int main(int argc, char** argv) {
     OpSuite suite;
     using Mode            = RaggedStateMode;
@@ -1523,6 +1816,10 @@ int main(int argc, char** argv) {
     add_ragged_bf16({"all-singletons", 16, 32, 0, true}, std::vector<int>(16, 1),
                     Mode::SharedSource);
     add_ragged_bf16({"sparse-chunked", 16, 48, 0, false}, {256, 1, 1, 256}, Mode::Permuted, true);
+#if NINFER_TARGET_V100
+    suite.add("gated_delta_net/v100/chunk64-hardening", test_chunk64_hardening,
+              {{"execution", "eager"}});
+#endif
 
     return suite.main(argc, argv);
 }

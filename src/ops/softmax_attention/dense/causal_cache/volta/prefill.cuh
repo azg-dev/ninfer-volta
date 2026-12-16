@@ -287,18 +287,18 @@ __global__ __launch_bounds__(kThreads, 1) void prefill_kernel(
 #pragma unroll
                     for (int pi = 0; pi < 2; ++pi)
 #pragma unroll
-                        for (int i = 0; i < 8; ++i)
+                        for (int i = 0; i < 8; ++i) {
+                            s[m][pi][i] *= scale_l2;
                             if (i & 2)
                                 bm_b = fmaxf(bm_b, s[m][pi][i]);
                             else
                                 bm_a = fmaxf(bm_a, s[m][pi][i]);
+                        }
 #pragma unroll
                     for (int mask = 2; mask <= 8; mask <<= 1) {
                         bm_a = fmaxf(bm_a, __shfl_xor_sync(0xffffffffu, bm_a, mask));
                         bm_b = fmaxf(bm_b, __shfl_xor_sync(0xffffffffu, bm_b, mask));
                     }
-                    bm_a *= scale_l2;
-                    bm_b *= scale_l2;
                     const float nm_a    = fmaxf(m_a[m], bm_a);
                     const float nm_b    = fmaxf(m_b[m], bm_b);
                     const float alpha_a = m_a[m] == -INFINITY ? 0.f : exp2_approx(m_a[m] - nm_a);
@@ -308,11 +308,11 @@ __global__ __launch_bounds__(kThreads, 1) void prefill_kernel(
                     for (int pi = 0; pi < 2; ++pi) {
 #pragma unroll
                         for (int g = 0; g < 4; ++g) {
-                            const int i        = g * 2;
-                            const bool upper   = (g & 1) != 0;
-                            const float neg_nm = upper ? -nm_b : -nm_a;
-                            const float p0     = exp2_approx(fmaf(s[m][pi][i], scale_l2, neg_nm));
-                            const float p1 = exp2_approx(fmaf(s[m][pi][i + 1], scale_l2, neg_nm));
+                            const int i      = g * 2;
+                            const bool upper = (g & 1) != 0;
+                            const float nm   = upper ? nm_b : nm_a;
+                            const float p0   = exp2_approx(s[m][pi][i] - nm);
+                            const float p1   = exp2_approx(s[m][pi][i + 1] - nm);
                             if (upper)
                                 bl_b += p0 + p1;
                             else
@@ -488,8 +488,9 @@ __global__ __launch_bounds__(kThreads, 1) void prefill_kernel(
                 if (row >= rows) continue;
                 const int d     = 32 * n + 8 * qp + (i & 4) + (lane & 2);
                 const float inv = (i & 2) ? inv_b : inv_a;
-                *reinterpret_cast<__nv_bfloat162*>(p.out + q_index(row, d)) =
-                    __floats2bfloat162_rn(acc[m][n][i] * inv, acc[m][n][i + 1] * inv);
+                const auto dst_idx = q_index(row, d);
+                p.out[dst_idx]     = __float2bfloat16_rn(acc[m][n][i] * inv);
+                p.out[dst_idx + 1] = __float2bfloat16_rn(acc[m][n][i + 1] * inv);
             }
     }
 }
@@ -497,9 +498,12 @@ __global__ __launch_bounds__(kThreads, 1) void prefill_kernel(
 template <bool UseRht = false>
 inline void launch(CausalAttentionOperands p, const half* keys, const half* values,
                    const int* valid_columns, int* exceptional, cudaStream_t stream) {
-    static const cudaError_t status = cudaFuncSetAttribute(
-        prefill_kernel<UseRht>, cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes);
-    CUDA_CHECK(status);
+    cudaFuncAttributes attr{};
+    CUDA_CHECK(cudaFuncGetAttributes(&attr, prefill_kernel<UseRht>));
+    if (attr.maxDynamicSharedSizeBytes < kSharedBytes) {
+        CUDA_CHECK(cudaFuncSetAttribute(prefill_kernel<UseRht>,
+                                        cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
+    }
     prefill_kernel<UseRht><<<dim3((p.width * 6 + kRows - 1) / kRows, 4), kThreads, kSharedBytes,
                              stream>>>(p, keys, values, valid_columns, exceptional);
 }

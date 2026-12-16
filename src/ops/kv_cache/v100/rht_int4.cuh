@@ -29,16 +29,45 @@ __host__ __device__ __forceinline__ constexpr bool rht_sign_is_neg(int d) noexce
 
 // Warp-level RHT forward: y = (x * s) H_256, lane l carries d = l + 32 * r.
 __device__ __forceinline__ void rht_d256_forward_inplace(float (&vals)[8], int lane) {
+    float local_max = 0.0f;
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         if ((rht_sign_word(r) >> lane) & 1u) vals[r] = -vals[r];
+        local_max = fmaxf(local_max, fabsf(vals[r]));
+    }
+    const bool prescale = __any_sync(0xffffffffu, local_max > 0x1p118f);
+    if (__builtin_expect(prescale, false)) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) vals[r] *= 0x1p-8f;
     }
     normalized_hadamard_d256_inplace(vals, lane);
+    if (__builtin_expect(prescale, false)) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float v = vals[r] * 0x1p8f;
+            vals[r]       = fminf(fmaxf(v, -3.4028234e38f), 3.4028234e38f);
+        }
+    }
 }
 
 // Warp-level RHT inverse: y = (x H_256) * s, lane l carries d = l + 32 * r.
 __device__ __forceinline__ void rht_d256_inverse_inplace(float (&vals)[8], int lane) {
+    float local_max = 0.0f;
+#pragma unroll
+    for (int r = 0; r < 8; ++r) local_max = fmaxf(local_max, fabsf(vals[r]));
+    const bool prescale = __any_sync(0xffffffffu, local_max > 0x1p118f);
+    if (__builtin_expect(prescale, false)) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) vals[r] *= 0x1p-8f;
+    }
     normalized_hadamard_d256_inplace(vals, lane);
+    if (__builtin_expect(prescale, false)) {
+#pragma unroll
+        for (int r = 0; r < 8; ++r) {
+            const float v = vals[r] * 0x1p8f;
+            vals[r]       = fminf(fmaxf(v, -3.4028234e38f), 3.4028234e38f);
+        }
+    }
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
         if ((rht_sign_word(r) >> lane) & 1u) vals[r] = -vals[r];
@@ -63,9 +92,10 @@ __device__ __forceinline__ Int4Fp16Scale int4_fp16_scale(float absmax) {
 
 // Quantize one element to unsigned offset-binary nibble u = q + 8 in [1..15] (zero -> 8).
 __device__ __forceinline__ unsigned int4_quant_u4(float x, float inv_scale) {
-    if (inv_scale == 0.0f || !isfinite(x)) return 8u;
-    int q = __float2int_rn(x * inv_scale);
-    q     = max(-7, min(7, q));
+    if (inv_scale == 0.0f || isnan(x)) return 8u;
+    const float scaled = fminf(fmaxf(x * inv_scale, -7.0f), 7.0f);
+    int q              = __float2int_rn(scaled);
+    q                  = max(-7, min(7, q));
     return static_cast<unsigned>(q + 8);
 }
 

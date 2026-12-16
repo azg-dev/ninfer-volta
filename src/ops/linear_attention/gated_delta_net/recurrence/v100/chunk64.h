@@ -44,19 +44,24 @@ struct alignas(256) ControlChunk64 {
     std::uint32_t solve_fp32_mask;
     std::uint32_t mqk_fp32_mask;
     std::uint32_t qk_ok;
-    std::uint32_t pad_[39];
+    float mqk_max;
+    double g_total;
+    std::uint32_t pad_[36];
 };
 
-// Separate cold exact-FP32 fallback storage, never touched on the fast path.
+// Separate cold exact-FP32/FP64 fallback storage, never touched on the fast path.
 struct alignas(256) ControlFallback64 {
     float solve_f[kLowerBlocks64][256];
     float mqk_f[kLowerBlocks64][256];
+    double g_prefix_f64[kChunkSize64];
+    float q_mant[kChunkSize64];
+    float k_mant[kChunkSize64];
 };
 
 static_assert(sizeof(QkChunk64) == 32768);
 static_assert(sizeof(ControlChunk64) == 11520);
 static_assert(sizeof(ControlChunk64) % 256 == 0);
-static_assert(sizeof(ControlFallback64) == 20480);
+static_assert(sizeof(ControlFallback64) == 21504);
 static_assert(sizeof(ControlFallback64) % 256 == 0);
 
 __host__ __device__ inline int chunk64_count(int tokens) {
@@ -71,6 +76,7 @@ struct Chunk64WorkspaceLayout {
     TensorRegion qk;
     TensorRegion control;
     TensorRegion fallback;
+    TensorRegion carry_state;
     std::size_t total_bytes;
 };
 
@@ -92,11 +98,16 @@ inline Chunk64WorkspaceLayout chunk64_workspace_layout(int qk_heads, int value_h
     layout.fallback = builder.add_tensor(DType::U8,
                                          {int(sizeof(ControlFallback64)), chunks, value_heads}, 256,
                                          "gdn.v100.fallback64");
+    if (total_chunks > static_cast<std::size_t>(kMaxWindowChunks64)) {
+        layout.carry_state = builder.add_tensor(
+            DType::FP32, {kStateDim, kStateDim, value_heads}, 256, "gdn.v100.carry64");
+    }
     layout.total_bytes = builder.finish(1, "GDN V100 BT=64 chunk workspace");
     return layout;
 }
 
 void launch_chunk64(const RecurrenceOperands& args, QkChunk64* qk, ControlChunk64* control,
-                    ControlFallback64* fallback, bool normalize_qk, cudaStream_t stream);
+                    ControlFallback64* fallback, float* carry_state, bool normalize_qk,
+                    cudaStream_t stream);
 
 } // namespace ninfer::ops::detail::gated_delta_net::v100

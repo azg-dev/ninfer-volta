@@ -234,60 +234,59 @@ struct FlashLaunchConfig {
     int nsm              = 0;
 };
 
-// One cached config per geometry: the shared-memory and occupancy figures depend
-// only on the tiling, so they are resolved once per instantiation.
+// Resolve tiling, shared-memory opt-in, and occupancy for the active device/CUDA context.
 template <typename Geometry>
-const FlashLaunchConfig& flash_launch_config() {
-    using P = VoltaFlashParams<Geometry>;
+FlashLaunchConfig flash_launch_config() {
+    using P           = VoltaFlashParams<Geometry>;
     constexpr int kDV = P::kDV;
 
-    static const FlashLaunchConfig config = [] {
-        FlashLaunchConfig c;
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    cudaDeviceProp prop{};
+    CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
 
-        int device = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
-        cudaDeviceProp prop{};
-        CUDA_CHECK(cudaGetDeviceProperties(&prop, device));
-        c.nsm = prop.multiProcessorCount;
+    FlashLaunchConfig c;
+    c.nsm         = prop.multiProcessorCount;
+    const int cc  = prop.major * 100 + prop.minor * 10;
 
-        const int cc = prop.major * 100 + prop.minor * 10;
+    const int nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2(kDKQ, kDV, P::kNcols, cc);
+    const int nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2(kDKQ, kDV, P::kNcols, cc);
+    const int nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(kDKQ, kDV, P::kNcols, cc);
+    const bool Q_in_reg      = ggml_cuda_fattn_mma_get_Q_in_reg(kDKQ, kDV, P::kNcols, cc);
+    const int nstages        = ggml_cuda_fattn_mma_get_nstages(kDKQ, kDV, P::kNcols1, P::kNcols2, cc);
 
-        const int nbatch_K2      = ggml_cuda_fattn_mma_get_nbatch_K2(kDKQ, kDV, P::kNcols, cc);
-        const int nbatch_V2      = ggml_cuda_fattn_mma_get_nbatch_V2(kDKQ, kDV, P::kNcols, cc);
-        const int nbatch_combine = ggml_cuda_fattn_mma_get_nbatch_combine(kDKQ, kDV, P::kNcols, cc);
-        const bool Q_in_reg      = ggml_cuda_fattn_mma_get_Q_in_reg(kDKQ, kDV, P::kNcols, cc);
-        const int nstages = ggml_cuda_fattn_mma_get_nstages(kDKQ, kDV, P::kNcols1, P::kNcols2, cc);
+    c.nthreads  = ggml_cuda_fattn_mma_get_nthreads(kDKQ, kDV, P::kNcols, cc);
+    c.nbatch_fa = ggml_cuda_fattn_mma_get_nbatch_fa(kDKQ, kDV, P::kNcols, cc);
+    c.nwarps    = c.nthreads / WARP_SIZE;
 
-        c.nthreads  = ggml_cuda_fattn_mma_get_nthreads(kDKQ, kDV, P::kNcols, cc);
-        c.nbatch_fa = ggml_cuda_fattn_mma_get_nbatch_fa(kDKQ, kDV, P::kNcols, cc);
-        c.nwarps    = c.nthreads / WARP_SIZE;
+    const int cols_per_warp = std::min(P::kNcols, get_cols_per_warp(cc));
 
-        const int cols_per_warp = std::min(P::kNcols, get_cols_per_warp(cc));
+    const size_t shared_KV_1stage =
+        size_t(c.nbatch_fa) * std::max(nbatch_K2 + 4, nbatch_V2 + 4) * sizeof(half2);
+    const size_t shared_KV_2stage =
+        size_t(c.nbatch_fa) * (nbatch_K2 + 4 + nbatch_V2 + 4) * sizeof(half2);
+    const size_t shared_Q    = size_t(P::kNcols) * (kDKQ / 2 + 4) * sizeof(half2);
+    const size_t shared_mask = size_t(P::kNcols1) * (c.nbatch_fa / 2 + 4) * sizeof(half2);
+    const size_t shared_combine =
+        size_t(c.nwarps) * cols_per_warp * (nbatch_combine + 4) * sizeof(half2);
+    const size_t shared_KV = nstages <= 1 ? shared_KV_1stage : shared_KV_2stage;
 
-        const size_t shared_KV_1stage =
-            size_t(c.nbatch_fa) * std::max(nbatch_K2 + 4, nbatch_V2 + 4) * sizeof(half2);
-        const size_t shared_KV_2stage =
-            size_t(c.nbatch_fa) * (nbatch_K2 + 4 + nbatch_V2 + 4) * sizeof(half2);
-        const size_t shared_Q    = size_t(P::kNcols) * (kDKQ / 2 + 4) * sizeof(half2);
-        const size_t shared_mask = size_t(P::kNcols1) * (c.nbatch_fa / 2 + 4) * sizeof(half2);
-        const size_t shared_combine =
-            size_t(c.nwarps) * cols_per_warp * (nbatch_combine + 4) * sizeof(half2);
-        const size_t shared_KV = nstages <= 1 ? shared_KV_1stage : shared_KV_2stage;
+    c.nbytes_shared =
+        std::max(shared_combine, Q_in_reg ? std::max(shared_Q, shared_KV + shared_mask)
+                                          : shared_Q + shared_KV + shared_mask);
 
-        c.nbytes_shared =
-            std::max(shared_combine, Q_in_reg ? std::max(shared_Q, shared_KV + shared_mask)
-                                              : shared_Q + shared_KV + shared_mask);
-
-        auto kernel = flash_attn_ext_f16<kDKQ, kDV, P::kNcols1, P::kNcols2, false, false>;
+    auto kernel = flash_attn_ext_f16<kDKQ, kDV, P::kNcols1, P::kNcols2, false, false>;
+    cudaFuncAttributes attr{};
+    CUDA_CHECK(cudaFuncGetAttributes(&attr, reinterpret_cast<const void*>(kernel)));
+    if (static_cast<size_t>(attr.maxDynamicSharedSizeBytes) < c.nbytes_shared) {
         CUDA_CHECK(cudaFuncSetAttribute(reinterpret_cast<const void*>(kernel),
                                         cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         c.nbytes_shared));
-        CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-            &c.blocks_per_sm, reinterpret_cast<const void*>(kernel), c.nthreads, c.nbytes_shared));
-        if (c.blocks_per_sm <= 0) { c.blocks_per_sm = 1; }
-        return c;
-    }();
-    return config;
+    }
+    CUDA_CHECK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &c.blocks_per_sm, reinterpret_cast<const void*>(kernel), c.nthreads, c.nbytes_shared));
+    if (c.blocks_per_sm <= 0) { c.blocks_per_sm = 1; }
+    return c;
 }
 
 // One Q-block through the vendored kernel plus its stream-K fixup.

@@ -257,10 +257,15 @@ void execute(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,
                                        source_offset, destination_offset);
 #if NINFER_TARGET_V100
     if (args.tokens >= gdn::v100::kMinChunk64Tokens) {
-        auto* qk64 = static_cast<gdn::v100::QkChunk64*>(layout.qk.bind(backing).data);
-        auto* ct64 = static_cast<gdn::v100::ControlChunk64*>(layout.control.bind(backing).data);
-        auto* fb64 = static_cast<gdn::v100::ControlFallback64*>(layout.index.bind(backing).data);
-        gdn::v100::launch_chunk64(args, qk64, ct64, fb64, normalize_qk, execution.stream());
+        const auto l64 =
+            gdn::v100::chunk64_workspace_layout(args.qk_heads, args.value_heads, args.tokens);
+        auto* qk64 = static_cast<gdn::v100::QkChunk64*>(l64.qk.bind(backing).data);
+        auto* ct64 = static_cast<gdn::v100::ControlChunk64*>(l64.control.bind(backing).data);
+        auto* fb64 = static_cast<gdn::v100::ControlFallback64*>(l64.fallback.bind(backing).data);
+        auto* carry64 = l64.carry_state.region.bytes
+                            ? static_cast<float*>(l64.carry_state.bind(backing).data)
+                            : nullptr;
+        gdn::v100::launch_chunk64(args, qk64, ct64, fb64, carry64, normalize_qk, execution.stream());
         return;
     }
 #endif
@@ -325,7 +330,10 @@ void launch_chunk_window(const gdn::RecurrenceOperands& args, const RaggedSequen
             auto* ct64 = static_cast<gdn::v100::ControlChunk64*>(l64.control.bind(backing).data);
             auto* fb64 =
                 static_cast<gdn::v100::ControlFallback64*>(l64.fallback.bind(backing).data);
-            gdn::v100::launch_chunk64(local, qk64, ct64, fb64, normalize_qk, stream);
+            auto* carry64 = l64.carry_state.region.bytes
+                                ? static_cast<float*>(l64.carry_state.bind(backing).data)
+                                : nullptr;
+            gdn::v100::launch_chunk64(local, qk64, ct64, fb64, carry64, normalize_qk, stream);
             return;
         }
 #else

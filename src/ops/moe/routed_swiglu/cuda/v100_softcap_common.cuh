@@ -95,7 +95,7 @@ __global__ __launch_bounds__(128) void prepare_bf16_to_fp16(const __nv_bfloat16*
         const int shift   = min(120, max(-120, 15 - exp_max));
         scale             = __uint_as_float(unsigned(shift + 127) << 23);
         if constexpr (CheckSmallest) {
-            if (exp_max + shift > 15 || smallest < 128u || int(smallest >> 7) + shift < 103)
+            if (exp_max + shift > 15 || smallest < 128u || int(smallest >> 7) + shift < 110)
                 fb = true;
         } else {
             if (exp_max + shift > 15 || exp_max + shift < -10) fb = true;

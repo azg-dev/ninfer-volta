@@ -29,36 +29,185 @@ __device__ __forceinline__ uint2 load_u8_bytes(const std::uint8_t* ptr) {
     }
 }
 
+__device__ __forceinline__ bool i4_scale_exceeds_fp16_safe(__half sc) {
+    return (__half_as_ushort(sc) & 0x7fffu) > 0x7000u; // > 8192.0h (7 * sc > 57344)
+}
+
+__device__ __forceinline__ bool i4_scale_below_safe_down(__half sc) {
+    const unsigned u = __half_as_ushort(sc) & 0x7fffu;
+    return u != 0u && u < 0x1000u; // < 2^-11 (times 0.125h would leave FP16 normal range)
+}
+
+template <int Warps>
+__device__ __forceinline__ int sparse_gqa_sync_or(int pred) {
+    if constexpr (Warps == 1) {
+        __syncwarp();
+        return __any_sync(0xffffffffu, pred);
+    } else {
+        return __syncthreads_or(pred);
+    }
+}
+
+// Subtract raw maxima BEFORE scaling by scale_log2 so huge non-pow2 Q*K logits
+// (e.g. 1.8e10) never lose exact score==maximum cancellation to FMA rounding.
+struct OnlineSoftmaxRowI4 {
+    float maximum;
+    float sum;
+
+    __device__ OnlineSoftmaxRowI4() : maximum(kAttentionNegativeInfinity), sum(0.0f) {}
+
+    __device__ __forceinline__ float update(float tile_maximum, float scale_log2) {
+        const float previous = maximum;
+        maximum              = fmaxf(maximum, tile_maximum);
+        if (previous == kAttentionNegativeInfinity || maximum == kAttentionNegativeInfinity)
+            return 1.0f;
+        return common::exp2_approx((previous - maximum) * scale_log2);
+    }
+
+    __device__ __forceinline__ void accumulate(float alpha, float tile_sum) {
+        sum = __fmaf_rn(sum, alpha, tile_sum);
+    }
+
+    __device__ __forceinline__ float probability(float score, float scale_log2) const {
+        if (score == kAttentionNegativeInfinity || maximum == kAttentionNegativeInfinity)
+            return 0.0f;
+        return common::exp2_approx((score - maximum) * scale_log2);
+    }
+};
+
+__device__ __forceinline__ double i4_dequant_like_hmma_f64(int code, __half sc) {
+    const __half qh = __int2half_rn(code);
+    if (i4_scale_exceeds_fp16_safe(sc)) {
+        return static_cast<double>(__half2float(__hmul(qh, __hmul(sc, __ushort_as_half(0x3000u))))) *
+               8.0;
+    }
+    return static_cast<double>(__half2float(__hmul(qh, sc)));
+}
+
+__device__ __forceinline__ float softmax_natural_state_weight(float maximum, float sum,
+                                                              float combined) {
+    return (sum > 0.0f && combined > -CUDART_INF_F)
+               ? common::exp2_approx((maximum - combined) * (2.0f * common::kLog2E))
+               : 0.0f;
+}
+
+__device__ __noinline__ float qsa_i4_qk_cold_fp32(
+    const std::uint16_t* q_smem, const std::uint8_t* key_data, std::int64_t key_row,
+    const std::uint8_t* ks_data, std::int64_t ks_row, const std::int64_t* addr_k,
+    const std::int64_t* addr_ks, int q_r, int k_tile, float q_inv) {
+    const int blk            = k_tile >> 2;
+    const int off            = k_tile & 3;
+    const std::uint8_t* kptr = key_data + addr_k[blk] + off * key_row;
+    const __half* kscp       = reinterpret_cast<const __half*>(ks_data + addr_ks[blk] + off * ks_row);
+    double dot               = 0.0;
+    for (int d = 0; d < 256; ++d) {
+        const half qh = __ushort_as_half(q_smem[q_r * 256 + common::swizzle_xor_64(q_r, d)]);
+        dot           = fma(static_cast<double>(__half2float(qh)),
+                            i4_dequant_like_hmma_f64(kv::extract_i4_code(kptr, d), kscp[d >> 5]),
+                            dot);
+    }
+    return static_cast<float>(dot * static_cast<double>(q_inv) * 0.03125);
+}
+
+__device__ __noinline__ float qsa_i4_pv_cold_fp32(
+    const half* p_row, const std::uint8_t* val_data, std::int64_t val_row,
+    const std::uint8_t* vs_data, std::int64_t vs_row, const std::int64_t* addr_v,
+    const std::int64_t* addr_vs, const unsigned* union_mask, int k0, int end, int k_base, int nk,
+    int dim, float cur) {
+    double acc = static_cast<double>(cur);
+    for (int lk = 0; lk < nk; ++lk) {
+        const int k_tile = k_base + lk;
+        if (k0 + k_tile >= end) continue;
+        if (union_mask != nullptr && (((union_mask[k_tile >> 2] >> ((k_tile & 3) * 8)) & 0xffu) == 0u))
+            continue;
+        const float pv = __half2float(p_row[lk]);
+        if (pv == 0.0f) continue;
+        const int blk            = k_tile >> 2;
+        const int off            = k_tile & 3;
+        const std::uint8_t* vptr = val_data + addr_v[blk] + off * val_row;
+        const __half vsc =
+            reinterpret_cast<const __half*>(vs_data + addr_vs[blk] + off * vs_row)[dim >> 5];
+        acc = fma(static_cast<double>(pv),
+                  i4_dequant_like_hmma_f64(kv::extract_i4_code(vptr, dim), vsc), acc);
+    }
+    return static_cast<float>(acc);
+}
+
+__device__ __forceinline__ float safe_rcp_f32(float denom) {
+    return (denom > 0.0f && isfinite(denom)) ? __frcp_rn(denom) : 0.0f;
+}
+
 template <int Warps, int Queries, int PaddedHeads = 8, int PacketHeads = 8, bool Ragged>
 __device__ void prepare_query_rht_i4(const SparseGqaKernelArguments<GeometryQ16, Ragged>& a,
                                      std::int64_t first, std::int64_t last, int head,
-                                     std::uint16_t* target, unsigned live_mask = ~0u) {
+                                     std::uint16_t* target, float* q_inv,
+                                     unsigned live_mask = ~0u) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     for (int row = warp; row < Queries * PaddedHeads; row += Warps) {
         const int column = row % PaddedHeads;
         const int h      = PacketHeads ? column / 8 * PacketHeads + column % 8 : column;
         const auto q     = first + row / PaddedHeads;
         float values[8]{};
+        float inv_row = 1.0f;
+        float q_sc    = 1.0f;
         if (q < last && ((live_mask >> (row / PaddedHeads)) & 1u) && h < a.ratio &&
             (!PacketHeads || column % 8 < PacketHeads)) {
+            float pre_max = 0.0f;
 #pragma unroll
-            for (int i = 0; i < 8; ++i)
+            for (int i = 0; i < 8; ++i) {
                 values[i] = __bfloat162float(
                     a.query[(q * a.query_heads + head * a.ratio + h) * 256 + lane + 32 * i]);
+                pre_max = fmaxf(pre_max, fabsf(values[i]));
+            }
+            pre_max = common::warp_max(pre_max);
+            if (__builtin_expect(pre_max > 1.0e34f && isfinite(pre_max), false)) {
+                constexpr float kPreDown = 1.0f / 65536.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) values[i] *= kPreDown;
+                inv_row = 65536.0f;
+            } else if (__builtin_expect(pre_max > 0.0f && pre_max < 1.0e-30f, false)) {
+                constexpr float kPreUp = 65536.0f;
+#pragma unroll
+                for (int i = 0; i < 8; ++i) values[i] *= kPreUp;
+                inv_row = 1.0f / 65536.0f;
+            }
             kv::rht_d256_forward_inplace(values, lane);
+            float post_max    = 0.0f;
+            float post_min_nz = 3.4028234e38f;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float av = fabsf(values[i]);
+                post_max       = fmaxf(post_max, av);
+                if (av > 0.0f) post_min_nz = fminf(post_min_nz, av);
+            }
+            post_max = common::warp_max(post_max);
+#pragma unroll
+            for (int step = 16; step > 0; step >>= 1)
+                post_min_nz = fminf(post_min_nz, __shfl_xor_sync(0xffffffffu, post_min_nz, step));
+            if (__builtin_expect(post_max > 0.0f && isfinite(post_max) &&
+                                     (post_max > 16384.0f || post_min_nz < (1.0f / 4096.0f)),
+                                 false)) {
+                const int exp    = static_cast<int>((__float_as_uint(post_max) >> 23) & 0xffu) - 127;
+                const int target = (post_max > 16384.0f) ? 8 : 14;
+                const int shift  = max(-125, min(120, target - exp));
+                q_sc             = __uint_as_float(static_cast<unsigned>(127 + shift) << 23);
+                inv_row *= __uint_as_float(static_cast<unsigned>(127 - shift) << 23);
+            }
         }
+        if (lane == 0) q_inv[row] = inv_row;
 #pragma unroll
         for (int i = 0; i < 8; ++i)
             target[row * 256 + common::swizzle_xor_64(row, lane + 32 * i)] =
-                __half_as_ushort(__float2half_rn(values[i]));
+                __half_as_ushort(__float2half_rn(values[i] * q_sc));
     }
     sparse_gqa_sync<Warps>();
 }
 
-template <int N, int Warps, bool Vector, bool Ragged, class Present>
-__device__ __forceinline__ void load_k_i4_direct(
+template <int N, int Warps, bool Vector, bool ScaleDown = false, bool Ragged, class Present>
+__device__ __forceinline__ unsigned load_k_i4_direct(
     const SparseGqaKernelArguments<GeometryQ16, Ragged>& a, const std::int64_t* addr_k,
     const std::int64_t* addr_ks, std::uint16_t* k_smem, int start, int end, Present present) {
+    unsigned flags = 0u;
     for (int idx = threadIdx.x; idx < N * 16; idx += Warps * 32) {
         const int row = idx >> 4;
         const int d   = (idx & 15) * 16;
@@ -68,8 +217,14 @@ __device__ __forceinline__ void load_k_i4_direct(
             const int blk   = row >> 2;
             const int off   = row & 3;
             const auto* src = a.key.data + addr_k[blk] + off * a.key.row + (d >> 1);
-            const __half sc = reinterpret_cast<const __half*>(
+            __half sc       = reinterpret_cast<const __half*>(
                 a.key_scale.data + addr_ks[blk] + off * a.key_scale.row)[d >> 5];
+            if constexpr (ScaleDown) {
+                sc = __hmul(sc, __ushort_as_half(0x3000u));
+            } else {
+                if (__builtin_expect(i4_scale_exceeds_fp16_safe(sc), false)) flags |= 1u;
+                if (__builtin_expect(i4_scale_below_safe_down(sc), false)) flags |= 2u;
+            }
             uint4 lo, hi;
             kv::direct_dequant16_i4(load_u8_bytes<Vector>(src), sc, lo, hi);
             common::store_vec(dst0, lo);
@@ -79,14 +234,16 @@ __device__ __forceinline__ void load_k_i4_direct(
             common::store_vec(dst1, make_uint4(0u, 0u, 0u, 0u));
         }
     }
+    return flags;
 }
 
-template <int N, int Warps, bool Vector, bool Ragged, class Present>
-__device__ __forceinline__ void load_vt_i4_direct(
+template <int N, int Warps, bool Vector, bool ScaleDown = false, bool Ragged, class Present>
+__device__ __forceinline__ unsigned load_vt_i4_direct(
     const SparseGqaKernelArguments<GeometryQ16, Ragged>& a, const std::int64_t* addr_v,
     const std::int64_t* addr_vs, std::uint16_t* vt_smem, int start, int end, Present present) {
     constexpr int VTStride  = N + 8;
     constexpr int ChunkMask = (N / 8) - 1;
+    unsigned flags          = 0u;
     for (int idx = threadIdx.x; idx < (N / 2) * 16; idx += Warps * 32) {
         const int r_pair = idx >> 4;
         const int row0   = r_pair * 2;
@@ -99,14 +256,26 @@ __device__ __forceinline__ void load_vt_i4_direct(
         uint4 lo0{}, hi0{}, lo1{}, hi1{};
         if (start + row0 < end && present(row0)) {
             const auto* src0 = a.value.data + addr_v[blk] + off0 * a.value.row + (d >> 1);
-            const __half s0  = reinterpret_cast<const __half*>(
+            __half s0        = reinterpret_cast<const __half*>(
                 a.value_scale.data + addr_vs[blk] + off0 * a.value_scale.row)[sg];
+            if constexpr (ScaleDown) {
+                s0 = __hmul(s0, __ushort_as_half(0x3000u));
+            } else {
+                if (__builtin_expect(i4_scale_exceeds_fp16_safe(s0), false)) flags |= 1u;
+                if (__builtin_expect(i4_scale_below_safe_down(s0), false)) flags |= 2u;
+            }
             kv::direct_dequant16_i4(load_u8_bytes<Vector>(src0), s0, lo0, hi0);
         }
         if (start + row1 < end && present(row1)) {
             const auto* src1 = a.value.data + addr_v[blk] + off1 * a.value.row + (d >> 1);
-            const __half s1  = reinterpret_cast<const __half*>(
+            __half s1        = reinterpret_cast<const __half*>(
                 a.value_scale.data + addr_vs[blk] + off1 * a.value_scale.row)[sg];
+            if constexpr (ScaleDown) {
+                s1 = __hmul(s1, __ushort_as_half(0x3000u));
+            } else {
+                if (__builtin_expect(i4_scale_exceeds_fp16_safe(s1), false)) flags |= 1u;
+                if (__builtin_expect(i4_scale_below_safe_down(s1), false)) flags |= 2u;
+            }
             kv::direct_dequant16_i4(load_u8_bytes<Vector>(src1), s1, lo1, hi1);
         }
         const int pk = (((row0 >> 3) ^ ((d >> 4) & ChunkMask)) << 3) | (row0 & 7);
@@ -120,6 +289,7 @@ __device__ __forceinline__ void load_vt_i4_direct(
             *reinterpret_cast<unsigned*>(&vt_smem[(d + 2 * j + 1) * VTStride + pk]) = p1;
         }
     }
+    return flags;
 }
 
 // Inverse RHT followed by QSA sigmoid gate, strided-32 coalesced across warp lanes.
@@ -222,6 +392,7 @@ struct VoltaGqaI4Storage {
     std::int64_t addr_vs[N / 4];
     float stat_max[2 * 8];
     float stat_sum[2 * 8];
+    float q_inv[MaxQueries * 8];
 };
 
 template <int N, int Warps, bool Vector, bool Prefix, int MaxQueries, int MaxNK, bool Ragged>
@@ -282,13 +453,15 @@ __device__ __forceinline__ void sparse_gqa_volta_hmma_i4_body(
     const int position   = Prefix ? (live ? a.positions[q] : -1) : end - 1;
     const auto address_q = Prefix ? last - 1 : first;
 
-    prepare_query_rht_i4<Warps, Queries, 8, 8>(a, first, last, head, s.q);
+    prepare_query_rht_i4<Warps, Queries, 8, 8>(a, first, last, head, s.q, s.q_inv);
 
-    constexpr float scale = common::kLog2E / 16;
+    constexpr float scale = 2.0f * common::kLog2E;
     float acc[8][8]{};
-    OnlineSoftmaxRow state[2];
+    OnlineSoftmaxRowI4 state[2];
 
-    const int q_row           = (Prefix ? warp : 0) * 8 + r;
+    const int q_base          = (Prefix ? warp : 0) * 8;
+    const int q_row           = q_base + r;
+    const float q_inv_row[2]{s.q_inv[q_base + m0], s.q_inv[q_base + m1]};
     const int k_base          = Prefix ? 0 : warp * 32;
     const auto always_present = [](int) { return true; };
 
@@ -309,23 +482,56 @@ __device__ __forceinline__ void sparse_gqa_volta_hmma_i4_body(
         }
         sparse_gqa_sync<Warps>();
 
-        load_k_i4_direct<N, Warps, Vector>(a, s.addr_k, s.addr_ks, s.k, k0, end, always_present);
-        sparse_gqa_sync<Warps>();
+        const unsigned k_flags =
+            load_k_i4_direct<N, Warps, Vector, false>(a, s.addr_k, s.addr_ks, s.k, k0, end,
+                                                      always_present);
+        const bool k_huge  = sparse_gqa_sync_or<Warps>(k_flags & 1u) != 0;
+        const bool k_mixed = k_huge && (sparse_gqa_sync_or<Warps>(k_flags & 2u) != 0);
+        if (__builtin_expect(k_huge && !k_mixed, false)) {
+            load_k_i4_direct<N, Warps, Vector, true>(a, s.addr_k, s.addr_ks, s.k, k0, end,
+                                                     always_present);
+            sparse_gqa_sync<Warps>();
+        }
 
         float alpha[2]{1.0f, 1.0f};
         if (warp < ActiveWarps) {
             float score[KeyTiles32][8]{};
-            for (int d = 0; d < 256; d += 8) {
-                const uint4 qv = *reinterpret_cast<const uint4*>(
-                    s.q + q_row * 256 + common::swizzle_xor_64(q_row, d));
+            if (__builtin_expect(k_mixed, false)) {
 #pragma unroll
                 for (int kt = 0; kt < KeyTiles32; ++kt) {
-                    const int kr   = k_base + kt * 32 + qp * 8 + r;
-                    const uint4 kv = *reinterpret_cast<const uint4*>(
-                        s.k + kr * 256 + common::swizzle_xor_64(kr, d));
-                    volta_qpn_mma(score[kt], qv.x, qv.y, kv.x, kv.y);
-                    volta_qpn_mma(score[kt], qv.z, qv.w, kv.z, kv.w);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int hi = (i >> 1) & 1;
+                        const int local_k =
+                            kt * 32 + qp * 8 + ((i & 1) | (lane & 2) | ((i >> 2) << 2));
+                        const int k_tile = k_base + local_k;
+                        if (k0 + k_tile <= position && k0 + k_tile < end) {
+                            score[kt][i] = qsa_i4_qk_cold_fp32(
+                                s.q, a.key.data, a.key.row, a.key_scale.data, a.key_scale.row,
+                                s.addr_k, s.addr_ks, q_base + (hi ? m1 : m0), k_tile,
+                                q_inv_row[hi]);
+                        }
+                    }
                 }
+            } else {
+                for (int d = 0; d < 256; d += 8) {
+                    const uint4 qv = *reinterpret_cast<const uint4*>(
+                        s.q + q_row * 256 + common::swizzle_xor_64(q_row, d));
+#pragma unroll
+                    for (int kt = 0; kt < KeyTiles32; ++kt) {
+                        const int kr   = k_base + kt * 32 + qp * 8 + r;
+                        const uint4 kv = *reinterpret_cast<const uint4*>(
+                            s.k + kr * 256 + common::swizzle_xor_64(kr, d));
+                        volta_qpn_mma(score[kt], qv.x, qv.y, kv.x, kv.y);
+                        volta_qpn_mma(score[kt], qv.z, qv.w, kv.z, kv.w);
+                    }
+                }
+                const float k_mult[2]{q_inv_row[0] * (k_huge ? 0.25f : 0.03125f),
+                                      q_inv_row[1] * (k_huge ? 0.25f : 0.03125f)};
+#pragma unroll
+                for (int kt = 0; kt < KeyTiles32; ++kt)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) score[kt][i] *= k_mult[(i >> 1) & 1];
             }
 
             float maximum[2]{-CUDART_INF_F, -CUDART_INF_F};
@@ -333,11 +539,11 @@ __device__ __forceinline__ void sparse_gqa_volta_hmma_i4_body(
             for (int kt = 0; kt < KeyTiles32; ++kt) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
+                    const int hi = (i >> 1) & 1;
                     const int local_k =
                         kt * 32 + qp * 8 + ((i & 1) | (lane & 2) | ((i >> 2) << 2));
                     if (k0 + k_base + local_k > position) score[kt][i] = -CUDART_INF_F;
-                    const int hi = (i >> 1) & 1;
-                    maximum[hi]  = fmaxf(maximum[hi], score[kt][i]);
+                    maximum[hi] = fmaxf(maximum[hi], score[kt][i]);
                 }
             }
 #pragma unroll
@@ -354,10 +560,10 @@ __device__ __forceinline__ void sparse_gqa_volta_hmma_i4_body(
             for (int kt = 0; kt < KeyTiles32; ++kt) {
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const int hi      = (i >> 1) & 1;
+                    const int hi = (i >> 1) & 1;
                     const int local_k =
                         kt * 32 + qp * 8 + ((i & 1) | (lane & 2) | ((i >> 2) << 2));
-                    const float p     = state[hi].probability(score[kt][i], scale);
+                    const float p = state[hi].probability(score[kt][i], scale);
                     tile_sum[hi] += p;
                     s.p[warp][hi ? m1 : m0][local_k] = __float2half_rn(p);
                 }
@@ -367,31 +573,64 @@ __device__ __forceinline__ void sparse_gqa_volta_hmma_i4_body(
         }
         sparse_gqa_sync<Warps>();
 
-        load_vt_i4_direct<N, Warps, Vector>(a, s.addr_v, s.addr_vs, s.vt, k0, end, always_present);
-        sparse_gqa_sync<Warps>();
+        const unsigned v_flags =
+            load_vt_i4_direct<N, Warps, Vector, false>(a, s.addr_v, s.addr_vs, s.vt, k0, end,
+                                                       always_present);
+        const bool v_huge  = sparse_gqa_sync_or<Warps>(v_flags & 1u) != 0;
+        const bool v_mixed = v_huge && (sparse_gqa_sync_or<Warps>(v_flags & 2u) != 0);
+        if (__builtin_expect(v_huge && !v_mixed, false)) {
+            load_vt_i4_direct<N, Warps, Vector, true>(a, s.addr_v, s.addr_vs, s.vt, k0, end,
+                                                      always_present);
+            sparse_gqa_sync<Warps>();
+        }
 
         if (warp < ActiveWarps) {
-#pragma unroll
-            for (int dt = 0; dt < 8; ++dt) {
-#pragma unroll
-                for (int i = 0; i < 8; ++i) acc[dt][i] *= alpha[(i >> 1) & 1];
-            }
-            for (int k8 = 0; k8 < NK; k8 += 8) {
-                const uint4 pv    = *reinterpret_cast<const uint4*>(&s.p[warp][r][k8]);
-                const int k_chunk = (k_base + k8) >> 3;
+            if (__builtin_expect(v_mixed, false)) {
 #pragma unroll
                 for (int dt = 0; dt < 8; ++dt) {
-                    const int col_d = dt * 32 + qp * 8 + r;
-                    const int pk    = ((k_chunk ^ ((col_d >> 4) & ChunkMask)) << 3);
-                    const uint4 vv  = *reinterpret_cast<const uint4*>(&s.vt[col_d * VTStride + pk]);
-                    volta_qpn_mma(acc[dt], pv.x, pv.y, vv.x, vv.y);
-                    volta_qpn_mma(acc[dt], pv.z, pv.w, vv.z, vv.w);
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const int hi  = (i >> 1) & 1;
+                        const int dim = dt * 32 + qp * 8 + (lane & 2) + ((i & 4) ? 4 : 0) + (i & 1);
+                        acc[dt][i]    = qsa_i4_pv_cold_fp32(
+                            &s.p[warp][hi ? m1 : m0][0], a.value.data, a.value.row,
+                            a.value_scale.data, a.value_scale.row, s.addr_v, s.addr_vs, nullptr,
+                            k0, end, k_base, NK, dim, acc[dt][i] * alpha[hi]);
+                    }
+                }
+            } else {
+                const float a_mul[2]{alpha[0] * (v_huge ? 0.125f : 1.0f),
+                                     alpha[1] * (v_huge ? 0.125f : 1.0f)};
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[dt][i] *= a_mul[(i >> 1) & 1];
+                }
+                for (int k8 = 0; k8 < NK; k8 += 8) {
+                    const uint4 pv    = *reinterpret_cast<const uint4*>(&s.p[warp][r][k8]);
+                    const int k_chunk = (k_base + k8) >> 3;
+#pragma unroll
+                    for (int dt = 0; dt < 8; ++dt) {
+                        const int col_d = dt * 32 + qp * 8 + r;
+                        const int pk    = ((k_chunk ^ ((col_d >> 4) & ChunkMask)) << 3);
+                        const uint4 vv =
+                            *reinterpret_cast<const uint4*>(&s.vt[col_d * VTStride + pk]);
+                        volta_qpn_mma(acc[dt], pv.x, pv.y, vv.x, vv.y);
+                        volta_qpn_mma(acc[dt], pv.z, pv.w, vv.z, vv.w);
+                    }
+                }
+                if (__builtin_expect(v_huge, false)) {
+#pragma unroll
+                    for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) acc[dt][i] *= 8.0f;
                 }
             }
         }
+        if (__builtin_expect(v_mixed, false)) sparse_gqa_sync<Warps>();
     }
 
-    float maximum[2]{state[0].maximum * scale, state[1].maximum * scale};
+    float maximum[2]{state[0].maximum, state[1].maximum};
     float sum[2]{state[0].sum, state[1].sum};
     if (warp < ActiveWarps) {
 #pragma unroll
@@ -431,8 +670,8 @@ __device__ __forceinline__ void sparse_gqa_volta_hmma_i4_body(
             float s_comb = 0.0f;
 #pragma unroll
             for (int w = 0; w < ActiveWarps; ++w) {
-                weights[w] = softmax_log2_state_weight(s.stat_max[w * 8 + h], s.stat_sum[w * 8 + h],
-                                                       m_comb);
+                weights[w] = softmax_natural_state_weight(s.stat_max[w * 8 + h],
+                                                          s.stat_sum[w * 8 + h], m_comb);
                 s_comb += weights[w] * s.stat_sum[w * 8 + h];
             }
             if (direct) {
@@ -444,7 +683,7 @@ __device__ __forceinline__ void sparse_gqa_volta_hmma_i4_body(
                         for (int j = 0; j < 8; ++j)
                             vals[j] += weights[w] * s.partial[(w * 8 + h) * 256 + lane + 32 * j];
                     }
-                    const float inv = __frcp_rn(s_comb);
+                    const float inv = safe_rcp_f32(s_comb);
 #pragma unroll
                     for (int j = 0; j < 8; ++j) vals[j] *= inv;
                     store_rht_gated_strided(a, q, first_head + h, vals, lane);
@@ -636,6 +875,7 @@ struct VoltaUnionI4Storage {
     std::int64_t addr_ks[N / 4];
     std::int64_t addr_vs[N / 4];
     unsigned mask[N / 4];
+    float q_inv[Warps * 8];
 };
 static_assert(VoltaUnionI4Storage::Warps * 512 * sizeof(float) <=
               sizeof(VoltaUnionI4Storage::k));
@@ -672,16 +912,18 @@ __launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_i4_kernel(
     const int end         = Dense ? (last > first ? a.positions[last - 1] + 1 : 0) : count * 4;
     const int first_head  = head * 8;
 
-    prepare_query_rht_i4<Warps, Warps, 8, 8>(a, first, last, head, s.q, active);
+    prepare_query_rht_i4<Warps, Warps, 8, 8>(a, first, last, head, s.q, s.q_inv, active);
 
-    constexpr float scale = common::kLog2E / 16;
+    constexpr float scale = 2.0f * common::kLog2E;
     float acc[8][8]{};
-    OnlineSoftmaxRow state[2];
+    OnlineSoftmaxRowI4 state[2];
 
     const int tiles    = (end + N - 1) / N;
     const int low      = int(blockIdx.y) * tiles / a.splits * N;
     const int high     = min(end, (int(blockIdx.y) + 1) * tiles / a.splits * N);
-    const int q_row    = warp * 8 + r;
+    const int q_base   = warp * 8;
+    const int q_row    = q_base + r;
+    const float q_inv_row[2]{s.q_inv[q_base + m0], s.q_inv[q_base + m1]};
     const auto present = [&](int row) {
         return Dense || (((s.mask[row >> 2] >> ((row & 3) * 8)) & 0xffu) != 0u);
     };
@@ -710,23 +952,52 @@ __launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_i4_kernel(
         }
         __syncthreads();
 
-        load_k_i4_direct<N, Warps, Vector>(a, s.addr_k, s.addr_ks, s.k, k0, end, present);
-        __syncthreads();
+        const unsigned k_flags =
+            load_k_i4_direct<N, Warps, Vector, false>(a, s.addr_k, s.addr_ks, s.k, k0, end,
+                                                      present);
+        const bool k_huge  = __syncthreads_or(k_flags & 1u) != 0;
+        const bool k_mixed = k_huge && (__syncthreads_or(k_flags & 2u) != 0);
+        if (__builtin_expect(k_huge && !k_mixed, false)) {
+            load_k_i4_direct<N, Warps, Vector, true>(a, s.addr_k, s.addr_ks, s.k, k0, end, present);
+            __syncthreads();
+        }
 
         float score[8]{};
-        for (int d = 0; d < 256; d += 8) {
-            const uint4 qv = *reinterpret_cast<const uint4*>(
-                s.q + q_row * 256 + common::swizzle_xor_64(q_row, d));
-            const int kr   = qp * 8 + r;
-            const uint4 kv = *reinterpret_cast<const uint4*>(
-                s.k + kr * 256 + common::swizzle_xor_64(kr, d));
-            volta_qpn_mma(score, qv.x, qv.y, kv.x, kv.y);
-            volta_qpn_mma(score, qv.z, qv.w, kv.z, kv.w);
+        if (__builtin_expect(k_mixed, false)) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int hi      = (i >> 1) & 1;
+                const int local_k = qp * 8 + ((i & 1) | (lane & 2) | ((i >> 2) << 2));
+                const bool k_ok   = Dense
+                                        ? (k0 + local_k <= position && k0 + local_k < end)
+                                        : (k0 + local_k < end &&
+                                           (s.mask[local_k >> 2] & (1u << (8 * (local_k & 3) + warp))));
+                if (k_ok) {
+                    score[i] = qsa_i4_qk_cold_fp32(
+                        s.q, a.key.data, a.key.row, a.key_scale.data, a.key_scale.row, s.addr_k,
+                        s.addr_ks, q_base + (hi ? m1 : m0), local_k, q_inv_row[hi]);
+                }
+            }
+        } else {
+            for (int d = 0; d < 256; d += 8) {
+                const uint4 qv = *reinterpret_cast<const uint4*>(
+                    s.q + q_row * 256 + common::swizzle_xor_64(q_row, d));
+                const int kr   = qp * 8 + r;
+                const uint4 kv = *reinterpret_cast<const uint4*>(
+                    s.k + kr * 256 + common::swizzle_xor_64(kr, d));
+                volta_qpn_mma(score, qv.x, qv.y, kv.x, kv.y);
+                volta_qpn_mma(score, qv.z, qv.w, kv.z, kv.w);
+            }
+            const float k_mult[2]{q_inv_row[0] * (k_huge ? 0.25f : 0.03125f),
+                                  q_inv_row[1] * (k_huge ? 0.25f : 0.03125f)};
+#pragma unroll
+            for (int i = 0; i < 8; ++i) score[i] *= k_mult[(i >> 1) & 1];
         }
 
         float maximum[2]{-CUDART_INF_F, -CUDART_INF_F};
 #pragma unroll
         for (int i = 0; i < 8; ++i) {
+            const int hi      = (i >> 1) & 1;
             const int local_k = qp * 8 + ((i & 1) | (lane & 2) | ((i >> 2) << 2));
             if constexpr (Dense) {
                 if (k0 + local_k > position) score[i] = -CUDART_INF_F;
@@ -735,8 +1006,7 @@ __launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_i4_kernel(
                     !(s.mask[local_k >> 2] & (1u << (8 * (local_k & 3) + warp))))
                     score[i] = -CUDART_INF_F;
             }
-            const int hi = (i >> 1) & 1;
-            maximum[hi]  = fmaxf(maximum[hi], score[i]);
+            maximum[hi] = fmaxf(maximum[hi], score[i]);
         }
 #pragma unroll
         for (int hi = 0; hi < 2; ++hi) {
@@ -760,29 +1030,62 @@ __launch_bounds__(256, 1) __global__ void qsa_volta_hmma_union_i4_kernel(
         state[1].accumulate(alpha[1], tile_sum[1]);
         __syncthreads();
 
-        load_vt_i4_direct<N, Warps, Vector>(a, s.addr_v, s.addr_vs, s.vt, k0, end, present);
-        __syncthreads();
-
-#pragma unroll
-        for (int dt = 0; dt < 8; ++dt) {
-#pragma unroll
-            for (int i = 0; i < 8; ++i) acc[dt][i] *= alpha[(i >> 1) & 1];
+        const unsigned v_flags =
+            load_vt_i4_direct<N, Warps, Vector, false>(a, s.addr_v, s.addr_vs, s.vt, k0, end,
+                                                       present);
+        const bool v_huge  = __syncthreads_or(v_flags & 1u) != 0;
+        const bool v_mixed = v_huge && (__syncthreads_or(v_flags & 2u) != 0);
+        if (__builtin_expect(v_huge && !v_mixed, false)) {
+            load_vt_i4_direct<N, Warps, Vector, true>(a, s.addr_v, s.addr_vs, s.vt, k0, end,
+                                                      present);
+            __syncthreads();
         }
-        for (int k8 = 0; k8 < N; k8 += 8) {
-            const uint4 pv    = *reinterpret_cast<const uint4*>(&s.p[warp][r][k8]);
-            const int k_chunk = k8 >> 3;
+
+        if (__builtin_expect(v_mixed, false)) {
+            const unsigned* u_mask = Dense ? nullptr : s.mask;
 #pragma unroll
             for (int dt = 0; dt < 8; ++dt) {
-                const int col_d = dt * 32 + qp * 8 + r;
-                const int pk    = ((k_chunk ^ ((col_d >> 4) & ChunkMask)) << 3);
-                const uint4 vv  = *reinterpret_cast<const uint4*>(&s.vt[col_d * VTStride + pk]);
-                volta_qpn_mma(acc[dt], pv.x, pv.y, vv.x, vv.y);
-                volta_qpn_mma(acc[dt], pv.z, pv.w, vv.z, vv.w);
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    const int hi  = (i >> 1) & 1;
+                    const int dim = dt * 32 + qp * 8 + (lane & 2) + ((i & 4) ? 4 : 0) + (i & 1);
+                    acc[dt][i]    = qsa_i4_pv_cold_fp32(
+                        &s.p[warp][hi ? m1 : m0][0], a.value.data, a.value.row,
+                        a.value_scale.data, a.value_scale.row, s.addr_v, s.addr_vs, u_mask, k0,
+                        end, 0, N, dim, acc[dt][i] * alpha[hi]);
+                }
+            }
+        } else {
+            const float a_mul[2]{alpha[0] * (v_huge ? 0.125f : 1.0f),
+                                 alpha[1] * (v_huge ? 0.125f : 1.0f)};
+#pragma unroll
+            for (int dt = 0; dt < 8; ++dt) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) acc[dt][i] *= a_mul[(i >> 1) & 1];
+            }
+            for (int k8 = 0; k8 < N; k8 += 8) {
+                const uint4 pv    = *reinterpret_cast<const uint4*>(&s.p[warp][r][k8]);
+                const int k_chunk = k8 >> 3;
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt) {
+                    const int col_d = dt * 32 + qp * 8 + r;
+                    const int pk    = ((k_chunk ^ ((col_d >> 4) & ChunkMask)) << 3);
+                    const uint4 vv  = *reinterpret_cast<const uint4*>(&s.vt[col_d * VTStride + pk]);
+                    volta_qpn_mma(acc[dt], pv.x, pv.y, vv.x, vv.y);
+                    volta_qpn_mma(acc[dt], pv.z, pv.w, vv.z, vv.w);
+                }
+            }
+            if (__builtin_expect(v_huge, false)) {
+#pragma unroll
+                for (int dt = 0; dt < 8; ++dt)
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) acc[dt][i] *= 8.0f;
             }
         }
+        if (__builtin_expect(v_mixed, false)) __syncthreads();
     }
 
-    float maximum[2]{state[0].maximum * scale, state[1].maximum * scale};
+    float maximum[2]{state[0].maximum, state[1].maximum};
     float sum[2]{state[0].sum, state[1].sum};
 #pragma unroll
     for (int hi = 0; hi < 2; ++hi) {
@@ -832,7 +1135,7 @@ __device__ __forceinline__ void sparse_gqa_merge_i4_row(
     const int lane = threadIdx.x & 31;
     float inverse;
     if (work.splits == 1) {
-        inverse = __frcp_rn(a.sum[a.partial_row(q, 0, h)]);
+        inverse = safe_rcp_f32(a.sum[a.partial_row(q, 0, h)]);
     } else {
         float maximum = -CUDART_INF_F;
         for (int i = lane; i < work.splits; i += 32)
@@ -841,11 +1144,11 @@ __device__ __forceinline__ void sparse_gqa_merge_i4_row(
         float sum = 0.0f;
         for (int i = lane; i < work.splits; i += 32) {
             const auto row = a.partial_row(q, i, h);
-            const auto w   = softmax_log2_state_weight(a.maximum[row], a.sum[row], maximum);
+            const auto w   = softmax_natural_state_weight(a.maximum[row], a.sum[row], maximum);
             weights[i]     = w;
             sum += w * a.sum[row];
         }
-        inverse = __frcp_rn(common::warp_sum(sum));
+        inverse = safe_rcp_f32(common::warp_sum(sum));
         __syncwarp();
     }
     float values[8]{};
@@ -886,7 +1189,7 @@ __global__ void sparse_gqa_merge_i4_kernel(SparseGqaKernelArguments<GeometryQ16,
         float sum = 0.0f;
         for (int s = lane; s < work.splits; s += 32) {
             const auto i  = a.partial_row(q, s, h);
-            const float w = softmax_log2_state_weight(a.maximum[i], a.sum[i], m);
+            const float w = softmax_natural_state_weight(a.maximum[i], a.sum[i], m);
             weights[s]    = w;
             sum += w * a.sum[i];
         }
@@ -901,7 +1204,7 @@ __global__ void sparse_gqa_merge_i4_kernel(SparseGqaKernelArguments<GeometryQ16,
         x += weights[s] * v.x;
         y += weights[s] * v.y;
     }
-    const float inv = __frcp_rn(denominator);
+    const float inv = safe_rcp_f32(denominator);
     __shared__ float row[256];
     row[d]     = x * inv;
     row[d + 1] = y * inv;
@@ -937,6 +1240,20 @@ __global__ void sparse_gqa_merge_i4_warp_kernel(SparseGqaKernelArguments<Geometr
     sparse_gqa_merge_i4_row(a, q, h, work, weights[warp]);
 }
 
+template <int Bytes, auto Kernel>
+int prepare_shared_for_context() {
+    static_assert(Bytes >= 0 && Bytes <= 99 * 1024);
+    if constexpr (Bytes > 0) {
+        cudaFuncAttributes attr{};
+        CUDA_CHECK(cudaFuncGetAttributes(&attr, Kernel));
+        if (attr.maxDynamicSharedSizeBytes < Bytes) {
+            CUDA_CHECK(
+                cudaFuncSetAttribute(Kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Bytes));
+        }
+    }
+    return Bytes;
+}
+
 template <bool Vector, bool Ragged>
 void launch_block_union_volta_i4(SparseGqaKernelArguments<GeometryQ16, Ragged> a, int queries,
                                  cudaStream_t stream) {
@@ -945,7 +1262,7 @@ void launch_block_union_volta_i4(SparseGqaKernelArguments<GeometryQ16, Ragged> a
     const auto submit_union = [&]<bool Dense>() {
         constexpr auto kernel = qsa_volta_hmma_union_i4_kernel<Dense, Vector, Ragged>;
         constexpr int bytes   = int(sizeof(VoltaUnionI4Storage));
-        const int shared      = common::prepare_shared<bytes, kernel, true>();
+        const int shared      = prepare_shared_for_context<bytes, kernel>();
         kernel<<<dim3(groups, a.splits, 2), 256, shared, stream>>>(a, queries);
     };
     submit_union.template operator()<true>();
@@ -953,7 +1270,7 @@ void launch_block_union_volta_i4(SparseGqaKernelArguments<GeometryQ16, Ragged> a
     {
         constexpr auto kernel = qsa_volta_hmma_fallback_i4_kernel<Vector, Ragged>;
         constexpr int bytes   = int(sizeof(VoltaGqaI4Storage<64, 2, 1, 32>));
-        const int shared      = common::prepare_shared<bytes, kernel, true>();
+        const int shared      = prepare_shared_for_context<bytes, kernel>();
         kernel<<<dim3(queries * 2, a.splits), 64, shared, stream>>>(a);
     }
     if (a.numerator)
@@ -991,7 +1308,7 @@ void submit_hmma_i4(SparseGqaKernelArguments<GeometryQ16, Ragged> a, int queries
     constexpr int MaxNK      = Prefix ? N : 32;
     constexpr auto kernel    = sparse_gqa_volta_hmma_i4_kernel<N, Warps, Vector, Prefix, Ragged>;
     constexpr int bytes      = int(sizeof(VoltaGqaI4Storage<N, Warps, MaxQueries, MaxNK>));
-    const int shared         = common::prepare_shared<bytes, kernel, true>();
+    const int shared         = prepare_shared_for_context<bytes, kernel>();
     const int groups         = Prefix ? (queries + Warps - 1) / Warps : queries;
     dim3 grid;
     if constexpr (Ragged) {

@@ -1,6 +1,7 @@
 #include "core/buffer.h"
 #include "core/platform.h"
 #include "ninfer/ops/moe.h"
+#include "ops/common/quant/nvfp4.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 #include "ops/suite.h"
@@ -593,6 +594,408 @@ int test_prefill_prod_max_fallback(Fixture& f) {
     return failures;
 }
 
+int test_astra_b1_hardening() {
+    const auto execution = cuda_environment().context.execution_view();
+    const auto dev       = execution.device();
+    int failures         = 0;
+
+    auto make_empty_nvfp4 = [](int n, int k) {
+        auto w = quantized_weight::make_patterned_weight(
+            QType::NVFP4, n, k, 1u, {.weight_scale = 1.F, .input_scale = 1.F});
+        std::fill(w.payload.begin(), w.payload.end(), std::uint8_t{0});
+        return w;
+    };
+    auto set_nvfp4 = [](PackedWeight& w, int row, int col, std::uint8_t nibble,
+                        std::uint8_t scale_e4m3) {
+        const int k             = w.weight.k;
+        const std::size_t c_off = std::size_t(row) * (k / 2) + (col / 2);
+        if (col & 1)
+            w.payload[c_off] = static_cast<std::uint8_t>((w.payload[c_off] & 0x0Fu) | (nibble << 4));
+        else
+            w.payload[c_off] = static_cast<std::uint8_t>((w.payload[c_off] & 0xF0u) | (nibble & 0x0Fu));
+        const std::size_t s_off =
+            w.scale_plane_offset + ops::common::nvfp4_scale_byte_offset(row, col / 16, k);
+        w.payload[s_off] = scale_e4m3;
+    };
+
+    // Build 6 physical expert slots:
+    // Slot 0 (A1 mixed-magnitude): gu row 0/I+0 reads col 0 (1.0), gu row 1/I+1 reads col 16 (1.0);
+    //   down row 0 reads ONLY col 1 (1.0) with divisor 2^-29.
+    // Slot 1 (A2 cold-fallback overflow): gu row 0/I+0 reads col 0 (1.0);
+    //   down row 0 reads col 0 with E2M1=+2.0 (nibble 4) * E4M3=256.0 (0x78) = 512.0, divisor 512.0.
+    // Slot 2 (A1 mixed-magnitude cancellation): gate[0]=gate[1]=x[0] (2^-10), up[0]=x[16] (2^-9),
+    //   up[1]=x[16]+x[32] (2^-9 + 2^-18, exact via separate BF16 coords!), gate[2]=up[2]=x[48] (1.0);
+    //   down row 0 has col 0=-1.0 (0xAu), col 1=+1.0 (2u), col 2=0, div=2^-29 -> expected ~1.000488.
+    // Slot 3 (gate=up=2^64 FP32 silu*up overflow): gu row 0/I+0 read col 0 (1.0);
+    //   down row 0 reads col 0 (1.0) with divisor 512.0 -> mathematical output 2^119.
+    // Slot 4 (negative SiLU overflow): gate[0]=x[0] (-90), up[0]=x[16] (90),
+    //   down row 0 reads col 0 (1.0) with divisor 2^-120 -> expected ~-8.822286.
+    // Slot 5 (grouped decode gate overflow): gate[0]=2*x[0] (2^128), up[0]=0.5*x[0] (2^126),
+    //   down row 0 reads col 0 (1.0) with divisor 2^127 -> mathematical output 2^127.
+    // Slot 6 (FP32 product underflow): all 512 channels have gate[r]=up[r]=x[0] (2^-75 -> prod=2^-151),
+    //   down row 0 has all 512 cols = 512.0 (E2M1=+2.0 * E4M3=256.0), divisor 2^-118 -> output 2^-15.
+    // Slot 7 (input prep wide dynamic range): x[0]=2^41, x[16]=1.0; gate[0]=up[0]=x[16] (1.0),
+    //   down row 0 reads col 0 (1.0) with divisor 1.0 -> output SiLU(1) ~ 0.731059.
+    // Slot 8 (prefill fallback premature FP32 narrowing): x[0]=2^-100, x[16]=2^100,
+    //   gate[0]=x[0] / 2^51 = 2^-151, up[0]=x[16] / 2^51 = 2^49, silu(2^-151)*2^49 = 2^-103,
+    //   down row 0 reads col 0 (1.0) with divisor 2^-103 -> output 1.0.
+    auto gu0 = make_empty_nvfp4(2 * I, H);
+    auto gu1 = make_empty_nvfp4(2 * I, H);
+    auto gu2 = make_empty_nvfp4(2 * I, H);
+    auto gu3 = make_empty_nvfp4(2 * I, H);
+    auto gu4 = make_empty_nvfp4(2 * I, H);
+    auto gu5 = make_empty_nvfp4(2 * I, H);
+    auto gu6 = make_empty_nvfp4(2 * I, H);
+    auto gu7 = make_empty_nvfp4(2 * I, H);
+    auto gu8 = make_empty_nvfp4(2 * I, H);
+    auto dn0 = make_empty_nvfp4(H, I);
+    auto dn1 = make_empty_nvfp4(H, I);
+    auto dn2 = make_empty_nvfp4(H, I);
+    auto dn3 = make_empty_nvfp4(H, I);
+    auto dn4 = make_empty_nvfp4(H, I);
+    auto dn5 = make_empty_nvfp4(H, I);
+    auto dn6 = make_empty_nvfp4(H, I);
+    auto dn7 = make_empty_nvfp4(H, I);
+    auto dn8 = make_empty_nvfp4(H, I);
+
+    // E2M1: 1 => +0.5, 2 => +1.0, 10 (0xA) => -1.0, 4 => +2.0. E4M3FN: 0x38 => 1.0, 0x78 => 256.0.
+    set_nvfp4(gu0, 0, 0, 2u, 0x38u);
+    set_nvfp4(gu0, I + 0, 0, 2u, 0x38u);
+    set_nvfp4(gu0, 1, 16, 2u, 0x38u);
+    set_nvfp4(gu0, I + 1, 16, 2u, 0x38u);
+    set_nvfp4(dn0, 0, 1, 2u, 0x38u);
+
+    set_nvfp4(gu1, 0, 0, 2u, 0x38u);
+    set_nvfp4(gu1, I + 0, 0, 2u, 0x38u);
+    set_nvfp4(dn1, 0, 0, 4u, 0x78u);
+
+    set_nvfp4(gu2, 0, 0, 2u, 0x38u);
+    set_nvfp4(gu2, 1, 0, 2u, 0x38u);
+    set_nvfp4(gu2, 2, 48, 2u, 0x38u);
+    set_nvfp4(gu2, I + 0, 16, 2u, 0x38u);
+    set_nvfp4(gu2, I + 1, 16, 2u, 0x38u);
+    set_nvfp4(gu2, I + 1, 32, 2u, 0x38u);
+    set_nvfp4(gu2, I + 2, 48, 2u, 0x38u);
+    set_nvfp4(dn2, 0, 0, 10u, 0x38u);
+    set_nvfp4(dn2, 0, 1, 2u, 0x38u);
+
+    set_nvfp4(gu3, 0, 0, 2u, 0x38u);
+    set_nvfp4(gu3, I + 0, 0, 2u, 0x38u);
+    set_nvfp4(dn3, 0, 0, 2u, 0x38u);
+
+    set_nvfp4(gu4, 0, 0, 2u, 0x38u);
+    set_nvfp4(gu4, I + 0, 16, 2u, 0x38u);
+    set_nvfp4(dn4, 0, 0, 2u, 0x38u);
+
+    set_nvfp4(gu5, 0, 0, 4u, 0x38u);       // gate = +2.0 * x[0]
+    set_nvfp4(gu5, I + 0, 0, 1u, 0x38u);   // up   = +0.5 * x[0]
+    set_nvfp4(dn5, 0, 0, 2u, 0x38u);
+
+    for (int r = 0; r < I; ++r) {
+        set_nvfp4(gu6, r, 0, 2u, 0x38u);
+        set_nvfp4(gu6, I + r, 0, 2u, 0x38u);
+        set_nvfp4(dn6, 0, r, 4u, 0x78u); // +2.0 * 256.0 = 512.0
+    }
+
+    set_nvfp4(gu7, 0, 16, 2u, 0x38u);
+    set_nvfp4(gu7, I + 0, 16, 2u, 0x38u);
+    set_nvfp4(dn7, 0, 0, 2u, 0x38u);
+
+    set_nvfp4(gu8, 0, 0, 2u, 0x38u);
+    set_nvfp4(gu8, I + 0, 16, 2u, 0x38u);
+    set_nvfp4(dn8, 0, 0, 2u, 0x38u);
+
+    const std::size_t gu_stride = gu0.scale_plane_offset + gu0.scale_plane_bytes;
+    const std::size_t dn_stride = dn0.scale_plane_offset + dn0.scale_plane_bytes;
+    DeviceBuffer gu_dev(dev, 9 * gu_stride), dn_dev(dev, 9 * dn_stride);
+    gu_dev.copy_from_host(gu0.payload.data(), gu_stride, 0 * gu_stride);
+    gu_dev.copy_from_host(gu1.payload.data(), gu_stride, 1 * gu_stride);
+    gu_dev.copy_from_host(gu2.payload.data(), gu_stride, 2 * gu_stride);
+    gu_dev.copy_from_host(gu3.payload.data(), gu_stride, 3 * gu_stride);
+    gu_dev.copy_from_host(gu4.payload.data(), gu_stride, 4 * gu_stride);
+    gu_dev.copy_from_host(gu5.payload.data(), gu_stride, 5 * gu_stride);
+    gu_dev.copy_from_host(gu6.payload.data(), gu_stride, 6 * gu_stride);
+    gu_dev.copy_from_host(gu7.payload.data(), gu_stride, 7 * gu_stride);
+    gu_dev.copy_from_host(gu8.payload.data(), gu_stride, 8 * gu_stride);
+    dn_dev.copy_from_host(dn0.payload.data(), dn_stride, 0 * dn_stride);
+    dn_dev.copy_from_host(dn1.payload.data(), dn_stride, 1 * dn_stride);
+    dn_dev.copy_from_host(dn2.payload.data(), dn_stride, 2 * dn_stride);
+    dn_dev.copy_from_host(dn3.payload.data(), dn_stride, 3 * dn_stride);
+    dn_dev.copy_from_host(dn4.payload.data(), dn_stride, 4 * dn_stride);
+    dn_dev.copy_from_host(dn5.payload.data(), dn_stride, 5 * dn_stride);
+    dn_dev.copy_from_host(dn6.payload.data(), dn_stride, 6 * dn_stride);
+    dn_dev.copy_from_host(dn7.payload.data(), dn_stride, 7 * dn_stride);
+    dn_dev.copy_from_host(dn8.payload.data(), dn_stride, 8 * dn_stride);
+
+    std::vector<std::uint32_t> idx_map(E, 0u);
+    idx_map[1] = 1u;
+    idx_map[2] = 2u;
+    idx_map[3] = 3u;
+    idx_map[4] = 4u;
+    idx_map[5] = 5u;
+    idx_map[6] = 6u;
+    idx_map[7] = 7u;
+    idx_map[8] = 8u;
+    auto didx  = to_device(idx_map);
+    auto dgu_s = to_device(std::vector<float>{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f,
+                                              std::ldexp(1.0f, 51)});
+    auto ddn_s = to_device(std::vector<float>{std::ldexp(1.0f, -29), 512.0f,
+                                              std::ldexp(1.0f, -29), 512.0f,
+                                              std::ldexp(1.0f, -120), std::ldexp(1.0f, 127),
+                                              std::ldexp(1.0f, -118), 1.0f,
+                                              std::ldexp(1.0f, -103)});
+
+    auto make_view = [&](const DeviceBuffer& buf, std::size_t stride, std::size_t sc_off,
+                         const DeviceBuffer& sc_buf) {
+        const auto* base = static_cast<const std::byte*>(buf.data());
+        return ExpertMatrixDeviceView{
+            .codes               = base,
+            .scales              = base + sc_off,
+            .code_stride         = stride,
+            .scale_stride        = stride,
+            .offsets             = nullptr,
+            .matrix_scales       = static_cast<const float*>(sc_buf.data()),
+            .matrix_scale_stride = 1,
+            .indexed_storage     = {},
+            .format              = QType::NVFP4,
+            .layout              = block_layout,
+            .expert_indices      = static_cast<const std::uint32_t*>(didx.data()),
+            .physical_count      = 9};
+    };
+
+    ops::CudaSwiGLUExperts experts{
+        {make_view(gu_dev, gu_stride, gu0.scale_plane_offset, dgu_s),
+         make_view(dn_dev, dn_stride, dn0.scale_plane_offset, ddn_s), E, dev},
+        {}};
+    ops::RoutedSwiGLUProfile p{
+        {H, I, QType::NVFP4, QType::NVFP4, block_layout, block_layout, LinearPolicy::A16Only,
+         LinearPolicy::A16Only},
+        E,
+        K};
+
+    // T=1 (vector_down_t1) overflow + gate=up=2^64 + negative SiLU + subnormal/zero underflow + wide input prep.
+    for (int sub_case = 0; sub_case < 8; ++sub_case) {
+        static constexpr int kExperts[8] = {1, 3, 4, 5, 6, 6, 7, 7};
+        const int expert_id              = kExperts[sub_case];
+        std::vector<float> hx(H, 0.0f);
+        std::vector<int> ids(K, -1);
+        std::vector<float> alpha(K, 0.0f);
+        if (sub_case == 0) {
+            hx[0] = std::ldexp(1.0f, 60);
+        } else if (sub_case == 1) {
+            hx[0] = std::ldexp(1.0f, 64);
+        } else if (sub_case == 2) {
+            hx[0]  = -90.0f;
+            hx[16] = 90.0f;
+        } else if (sub_case == 3) {
+            hx[0] = std::ldexp(1.0f, 127);
+        } else if (sub_case == 4) {
+            hx[0] = std::ldexp(1.0f, -75);
+        } else if (sub_case == 5) {
+            hx[0] = 1.5f * std::ldexp(1.0f, -75);
+        } else if (sub_case == 6) {
+            hx[0]  = std::ldexp(1.0f, 41);
+            hx[16] = 1.0f;
+        } else {
+            hx[0]  = std::ldexp(1.0f, 39);
+            hx[16] = 1.25f;
+        }
+        ids[0]   = expert_id;
+        alpha[0] = 1.0f;
+        round_to_bf16(hx);
+        auto dx     = to_device_bf16(hx);
+        auto dids   = to_device(ids);
+        auto dalpha = to_device(alpha);
+        DeviceBuffer dy(dev, std::size_t(H) * sizeof(float));
+        const std::size_t cap = ops::routed_swiglu_workspace_capacity_bytes(
+            p, ExpertSubsetKind::All, DType::FP32, MoeEpilogue::Write, 1, 1);
+        DeviceBuffer scratch(dev, std::max<std::size_t>(cap, 256));
+        MemoryArena arena(scratch.span());
+        Tensor tx(dx.span(), DType::BF16, {H, 1}), ty(dy.span(), DType::FP32, {H, 1});
+        ops::ExpertRoutes routes{Tensor(dids.span(), DType::I32, {K, 1}),
+                                 Tensor(dalpha.span(), DType::FP32, {K, 1})};
+        ops::routed_swiglu(tx, p, experts, routes, {}, MoeEpilogue::Write, ty, arena, execution);
+        cuda_check(cudaStreamSynchronize(execution.stream()), "sync astra t1 hardening");
+        const auto got     = from_device<float>(dy, H);
+        const double exp_v = sub_case == 0   ? std::ldexp(1.0, 120)
+                             : sub_case == 1 ? std::ldexp(1.0, 119)
+                             : sub_case == 2
+                                 ? ((-90.0 * std::exp(-90.0)) / (1.0 + std::exp(-90.0)) * 90.0) /
+                                       std::ldexp(1.0, -120)
+                             : sub_case == 3 ? std::ldexp(1.0, 127)
+                             : sub_case == 4 ? std::ldexp(1.0, -15)
+                             : sub_case == 5 ? (2.25 * std::ldexp(1.0, -15))
+                             : sub_case == 6 ? (1.0 / (1.0 + std::exp(-1.0)))
+                                             : ((1.25 / (1.0 + std::exp(-1.25))) * 1.25);
+        if (!std::isfinite(got[0]) || std::fabs(double(got[0]) - exp_v) > 1e-2 * std::fabs(exp_v)) {
+            std::cerr << "astra-b1/t1 sub=" << sub_case << " failed: got=" << got[0]
+                      << " expected=" << exp_v << "\n";
+            ++failures;
+        }
+    }
+
+    for (int t : {11, 128}) {
+        std::vector<float> hx(std::size_t(t) * H, 0.0f);
+        std::vector<int> ids(std::size_t(t) * K, -1);
+        std::vector<float> alpha(std::size_t(t) * K, 0.0f);
+        // Token 0: A1 mixed-magnitude -> expert 0.
+        hx[0 * H + 0]    = 1.0f;
+        hx[0 * H + 16]   = std::ldexp(1.0f, -14);
+        ids[0 * K + 0]   = 0;
+        alpha[0 * K + 0] = 1.0f;
+        // Token 1: A2 cold-fallback overflow -> expert 1.
+        hx[1 * H + 0]    = std::ldexp(1.0f, 60);
+        ids[1 * K + 0]   = 1;
+        alpha[1 * K + 0] = 1.0f;
+        // Token 2: A1 mixed-magnitude cancellation -> expert 2 (gate0/1=2^-10, up0=2^-9,
+        //   up1=2^-9+2^-18 from separate exact BF16 coords, plus decoy ch2=1.0 raising max > 2^-4).
+        hx[2 * H + 0]    = std::ldexp(1.0f, -10);
+        hx[2 * H + 16]   = std::ldexp(1.0f, -9);
+        hx[2 * H + 32]   = std::ldexp(1.0f, -18);
+        hx[2 * H + 48]   = 1.0f;
+        ids[2 * K + 0]   = 2;
+        alpha[2 * K + 0] = 1.0f;
+        // Token 3: gate=up=2^64 FP32 silu*up overflow -> finite 2^119 via expert 3.
+        hx[3 * H + 0]    = std::ldexp(1.0f, 64);
+        ids[3 * K + 0]   = 3;
+        alpha[3 * K + 0] = 1.0f;
+        // Token 4: negative SiLU overflow (gate=-90, up=90, div=2^-120) -> ~-8.822286 via expert 4.
+        hx[4 * H + 0]    = -90.0f;
+        hx[4 * H + 16]   = 90.0f;
+        ids[4 * K + 0]   = 4;
+        alpha[4 * K + 0] = 1.0f;
+        // Token 5: gate projection overflow (x=2^127, gate=2*x=2^128, up=0.5*x=2^126, div=2^127 -> 2^127).
+        hx[5 * H + 0]    = std::ldexp(1.0f, 127);
+        ids[5 * K + 0]   = 5;
+        alpha[5 * K + 0] = 1.0f;
+        // Token 6: FP32 product underflow (512 channels, gate=up=2^-75, down=512, div=2^-118 -> 2^-15).
+        hx[6 * H + 0]    = std::ldexp(1.0f, -75);
+        ids[6 * K + 0]   = 6;
+        alpha[6 * K + 0] = 1.0f;
+        // Token 7: wide BF16 input dynamic range (x[0]=2^41, x[16]=1.0 -> SiLU(1) ~ 0.731059).
+        hx[7 * H + 0]    = std::ldexp(1.0f, 41);
+        hx[7 * H + 16]   = 1.0f;
+        ids[7 * K + 0]   = 7;
+        alpha[7 * K + 0] = 1.0f;
+        // Token 8: nonzero FP32 subnormal product (gate=up=1.5*2^-75 -> 2.25 * 2^-15).
+        hx[8 * H + 0]    = 1.5f * std::ldexp(1.0f, -75);
+        ids[8 * K + 0]   = 6;
+        alpha[8 * K + 0] = 1.0f;
+        // Token 9: FP16 subnormal rounding boundary in input prep (x[0]=2^39, x[16]=1.25 -> SiLU(1.25)*1.25).
+        hx[9 * H + 0]    = std::ldexp(1.0f, 39);
+        hx[9 * H + 16]   = 1.25f;
+        ids[9 * K + 0]   = 7;
+        alpha[9 * K + 0] = 1.0f;
+        // Token 10: Prefill input fallback premature narrowing (x[0]=2^-100, x[16]=2^100, gu_div=2^51, dn_div=2^-103 -> 1.0).
+        hx[10 * H + 0]    = std::ldexp(1.0f, -100);
+        hx[10 * H + 16]   = std::ldexp(1.0f, 100);
+        ids[10 * K + 0]   = 8;
+        alpha[10 * K + 0] = 1.0f;
+        round_to_bf16(hx);
+
+        auto dx     = to_device_bf16(hx);
+        auto dids   = to_device(ids);
+        auto dalpha = to_device(alpha);
+        DeviceBuffer dy(dev, std::size_t(t) * H * sizeof(float));
+        const std::size_t cap = ops::routed_swiglu_workspace_capacity_bytes(
+            p, ExpertSubsetKind::All, DType::FP32, MoeEpilogue::Write, t, t);
+        DeviceBuffer scratch(dev, cap);
+        MemoryArena arena(scratch.span());
+        Tensor tx(dx.span(), DType::BF16, {H, t}), ty(dy.span(), DType::FP32, {H, t});
+        ops::ExpertRoutes routes{Tensor(dids.span(), DType::I32, {K, t}),
+                                 Tensor(dalpha.span(), DType::FP32, {K, t})};
+        ops::routed_swiglu(tx, p, experts, routes, {}, MoeEpilogue::Write, ty, arena, execution);
+        cuda_check(cudaStreamSynchronize(execution.stream()), "sync astra b1 hardening");
+        const auto got = from_device<float>(dy, std::size_t(t) * H);
+
+        const double g1     = std::ldexp(1.0, -14);
+        const double exp_a1 = ((g1 / (1.0 + std::exp(-g1))) * g1) / std::ldexp(1.0, -29);
+        const double got_a1 = got[0 * H + 0];
+        if (!std::isfinite(got_a1) || std::fabs(got_a1 - exp_a1) > 1e-3 * exp_a1) {
+            std::cerr << "astra-b1/t" << t << " A1 mixed-magnitude failed: got=" << got_a1
+                      << " expected=" << exp_a1 << "\n";
+            ++failures;
+        }
+        const double exp_a2 = std::ldexp(1.0, 120);
+        const double got_a2 = got[1 * H + 0];
+        if (!std::isfinite(got_a2) || std::fabs(got_a2 - exp_a2) > 1e-3 * exp_a2) {
+            std::cerr << "astra-b1/t" << t << " A2 cold-overflow failed: got=" << got_a2
+                      << " expected=" << exp_a2 << "\n";
+            ++failures;
+        }
+        const double gc      = std::ldexp(1.0, -10);
+        const double silu_gc = gc / (1.0 + std::exp(-gc));
+        const double u0c     = double(hx[2 * H + 16]);
+        const double u1c     = double(hx[2 * H + 16]) + double(hx[2 * H + 32]);
+        const double exp_c   = (silu_gc * u1c - silu_gc * u0c) / std::ldexp(1.0, -29);
+        const double got_c   = got[2 * H + 0];
+        if (!(exp_c > 0.5) || !std::isfinite(got_c) || std::fabs(got_c - exp_c) > 1e-2 * std::fabs(exp_c)) {
+            std::cerr << "astra-b1/t" << t << " A1 mixed cancellation failed: got=" << got_c
+                      << " expected=" << exp_c << "\n";
+            ++failures;
+        }
+        const double exp_f64 = std::ldexp(1.0, 119);
+        const double got_f64 = got[3 * H + 0];
+        if (!std::isfinite(got_f64) || std::fabs(got_f64 - exp_f64) > 1e-3 * exp_f64) {
+            std::cerr << "astra-b1/t" << t << " gate=up=2^64 failed: got=" << got_f64
+                      << " expected=" << exp_f64 << "\n";
+            ++failures;
+        }
+        const double exp_nsilu =
+            ((-90.0 * std::exp(-90.0)) / (1.0 + std::exp(-90.0)) * 90.0) / std::ldexp(1.0, -120);
+        const double got_nsilu = got[4 * H + 0];
+        if (!std::isfinite(got_nsilu) ||
+            std::fabs(got_nsilu - exp_nsilu) > 1e-2 * std::fabs(exp_nsilu)) {
+            std::cerr << "astra-b1/t" << t << " negative SiLU overflow failed: got=" << got_nsilu
+                      << " expected=" << exp_nsilu << "\n";
+            ++failures;
+        }
+        const double exp_go = std::ldexp(1.0, 127);
+        const double got_go = got[5 * H + 0];
+        if (!std::isfinite(got_go) || std::fabs(got_go - exp_go) > 1e-3 * exp_go) {
+            std::cerr << "astra-b1/t" << t << " gate projection overflow failed: got=" << got_go
+                      << " expected=" << exp_go << "\n";
+            ++failures;
+        }
+        const double exp_uf = std::ldexp(1.0, -15);
+        const double got_uf = got[6 * H + 0];
+        if (!std::isfinite(got_uf) || std::fabs(got_uf - exp_uf) > 1e-2 * exp_uf) {
+            std::cerr << "astra-b1/t" << t << " FP32 product underflow failed: got=" << got_uf
+                      << " expected=" << exp_uf << "\n";
+            ++failures;
+        }
+        const double exp_wp = 1.0 / (1.0 + std::exp(-1.0));
+        const double got_wp = got[7 * H + 0];
+        if (!std::isfinite(got_wp) || std::fabs(got_wp - exp_wp) > 1e-2 * exp_wp) {
+            std::cerr << "astra-b1/t" << t << " wide input prep failed: got=" << got_wp
+                      << " expected=" << exp_wp << "\n";
+            ++failures;
+        }
+        const double exp_sub = 2.25 * std::ldexp(1.0, -15);
+        const double got_sub = got[8 * H + 0];
+        if (!std::isfinite(got_sub) || std::fabs(got_sub - exp_sub) > 1e-2 * exp_sub) {
+            std::cerr << "astra-b1/t" << t << " FP32 subnormal product failed: got=" << got_sub
+                      << " expected=" << exp_sub << "\n";
+            ++failures;
+        }
+        const double exp_subp = (1.25 / (1.0 + std::exp(-1.25))) * 1.25;
+        const double got_subp = got[9 * H + 0];
+        if (!std::isfinite(got_subp) || std::fabs(got_subp - exp_subp) > 1e-2 * exp_subp) {
+            std::cerr << "astra-b1/t" << t << " input prep subnormal rounding failed: got=" << got_subp
+                      << " expected=" << exp_subp << "\n";
+            ++failures;
+        }
+        const double exp_pn = 1.0;
+        const double got_pn = got[10 * H + 0];
+        if (!std::isfinite(got_pn) || std::fabs(got_pn - exp_pn) > 1e-2) {
+            std::cerr << "astra-b1/t" << t << " prefill fallback narrowing failed: got=" << got_pn
+                      << " expected=" << exp_pn << "\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 } // namespace
 
 void add_nvfp4_h2048_cases(OpSuite& suite) {
@@ -731,6 +1134,7 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
         "validity/sliced/write");
     catalogue.push_back({prefix + "rejections", {{"format", "nvfp4_h2048"}}});
     catalogue.push_back({prefix + "prefill-prod-max-fallback", {{"format", "nvfp4_h2048"}}});
+    catalogue.push_back({prefix + "astra-b1-hardening", {{"format", "nvfp4_h2048"}}});
     suite.add(std::move(catalogue), [cases = std::move(cases)](auto selected) {
         Fixture fixture;
         int failures = 0;
@@ -739,8 +1143,10 @@ void add_nvfp4_h2048_cases(OpSuite& suite) {
                 failures += run(fixture, cases[i].first, cases[i].second);
             else if (i == cases.size())
                 failures += test_rejections(fixture);
-            else
+            else if (i == cases.size() + 1)
                 failures += test_prefill_prod_max_fallback(fixture);
+            else
+                failures += test_astra_b1_hardening();
         }
         return failures;
     });

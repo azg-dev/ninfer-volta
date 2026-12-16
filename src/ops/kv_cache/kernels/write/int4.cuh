@@ -69,6 +69,7 @@ __launch_bounds__(256) __global__
     constexpr int Warps         = 8;
     constexpr unsigned FullMask = 0xffffffffu;
     const int tokens            = metadata.valid_tokens(width);
+    if (tokens <= 0) return;
     const int warp              = static_cast<int>(threadIdx.x) >> 5;
     const int lane              = static_cast<int>(threadIdx.x) & 31;
     using Row = std::conditional_t<std::is_same_v<Metadata, RaggedMetadata>, std::int64_t, int>;
@@ -99,6 +100,7 @@ __launch_bounds__(256) __global__
     constexpr int TokensPerTile = 8;
     constexpr unsigned FullMask = 0xffffffffu;
     const int tokens            = metadata.valid_tokens(width);
+    if (tokens <= 0) return;
     const int warp              = static_cast<int>(threadIdx.x) >> 5;
     const int lane              = static_cast<int>(threadIdx.x) & 31;
     const int kv_head           = static_cast<int>(blockIdx.y);

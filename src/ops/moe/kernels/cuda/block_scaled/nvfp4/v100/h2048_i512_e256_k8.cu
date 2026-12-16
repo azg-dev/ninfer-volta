@@ -39,16 +39,23 @@ using v100::fp8_pair_to_half2;
 using v100::inverse_pow2;
 using v100::nvfp4_word_to_half2x4;
 
-__device__ __forceinline__ float v100_silu(float x) {
-    if (__builtin_expect(x > -87.0f && x < 88.0f, true)) {
-        return __fdividef(x, 1.0f + __expf(-x));
-    }
-    return common::silu(x);
-}
-
 __device__ __forceinline__ bool is_normal_f32(float x) {
     const unsigned exp = __float_as_uint(x) & 0x7f800000u;
     return exp != 0u && exp != 0x7f800000u;
+}
+
+__device__ __forceinline__ float v100_silu_mul_safe(float g, float u) {
+    if (__builtin_expect(g > -80.0f && g < 88.0f, true)) {
+        const float p = __fdividef(g, 1.0f + __expf(-g)) * u;
+        if (__builtin_expect(!is_normal_f32(p) && g != 0.0f && u != 0.0f, false))
+            return __int_as_float(0x7f800000);
+        return p;
+    }
+    if (g <= -80.0f && u != 0.0f) return __int_as_float(0x7f800000);
+    const float p = common::silu(g) * u;
+    if (__builtin_expect(!is_normal_f32(p) && g != 0.0f && u != 0.0f, false))
+        return __int_as_float(0x7f800000);
+    return p;
 }
 
 __device__ __forceinline__ bool try_hoist_div_scale(float inv, float divisor, float& out_f) {
@@ -72,9 +79,16 @@ __device__ __forceinline__ bool try_hoist_down_scale(float inv, float cval, floa
 
 __device__ __forceinline__ float scale_by_divisor(float val, float inv_scale, float divisor) {
     float f;
-    if (__builtin_expect(try_hoist_div_scale(inv_scale, divisor, f), true)) return val * f;
-    return static_cast<float>((static_cast<double>(val) * static_cast<double>(inv_scale)) /
-                              static_cast<double>(divisor));
+    float res;
+    if (__builtin_expect(try_hoist_div_scale(inv_scale, divisor, f), true)) {
+        res = val * f;
+    } else {
+        res = static_cast<float>((static_cast<double>(val) * static_cast<double>(inv_scale)) /
+                                 static_cast<double>(divisor));
+    }
+    if (__builtin_expect(!is_normal_f32(res) && val != 0.0f, false))
+        return __int_as_float(0x7f800000);
+    return res;
 }
 
 __device__ __forceinline__ float scale_down_val(float val, float inv_scale, float divisor,
@@ -161,6 +175,56 @@ __device__ __forceinline__ float dot_fp32_k16_fast(float sum, uint2 packed, std:
     return sum;
 }
 
+__device__ __forceinline__ double silu_f64(double x) {
+    return x >= 0.0 ? x / (1.0 + exp(-x)) : (x * exp(x)) / (1.0 + exp(x));
+}
+
+__device__ __forceinline__ float silu_mul_safe_f32(float g, float u) {
+    // Guard against FP32 expf(-g) overflow or subnormal/zero underflow silently degrading silu(g)*u.
+    // Emitting +Inf triggers the exact FP64 silu_f64 fallback with zero overhead on normal gates.
+    if (__builtin_expect(g <= -80.0f && u != 0.0f, false)) return __int_as_float(0x7f800000);
+    const float p = common::silu(g) * u;
+    if (__builtin_expect(!is_normal_f32(p) && g != 0.0f && u != 0.0f, false))
+        return __int_as_float(0x7f800000);
+    return p;
+}
+
+__device__ __forceinline__ double dot_fp64_k16_f64(double sum, uint2 packed,
+                                                   std::uint8_t scale_code, const double* x) {
+    const half2 sc = fp8_pair_to_half2(scale_code, scale_code);
+    half2 w0[4], w1[4];
+    nvfp4_word_to_half2x4(packed.x, sc, w0);
+    nvfp4_word_to_half2x4(packed.y, sc, w1);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 p0 = __half22float2(w0[j]);
+        const float2 p1 = __half22float2(w1[j]);
+        sum             = fma(x[j], double(p0.x), fma(x[j + 4], double(p0.y), sum));
+        sum             = fma(x[j + 8], double(p1.x), fma(x[j + 12], double(p1.y), sum));
+    }
+    return sum;
+}
+
+__device__ __forceinline__ double dot_bf16_k16_f64(double sum, unsigned w0_word, unsigned w1_word,
+                                                   std::uint8_t scale_code, uint4 x0, uint4 x1) {
+    const half2 sc = fp8_pair_to_half2(scale_code, scale_code);
+    half2 w0[4], w1[4];
+    nvfp4_word_to_half2x4(w0_word, sc, w0);
+    nvfp4_word_to_half2x4(w1_word, sc, w1);
+    const auto* b0 = reinterpret_cast<const __nv_bfloat16*>(&x0);
+    const auto* b1 = reinterpret_cast<const __nv_bfloat16*>(&x1);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 p0 = __half22float2(w0[j]);
+        const float2 p1 = __half22float2(w1[j]);
+        sum = fma(double(__bfloat162float(b0[j])), double(p0.x),
+                  fma(double(__bfloat162float(b0[j + 4])), double(p0.y), sum));
+        sum = fma(double(__bfloat162float(b1[j])), double(p1.x),
+                  fma(double(__bfloat162float(b1[j + 4])), double(p1.y), sum));
+    }
+    return sum;
+}
+
 __device__ __forceinline__ int v100_moe_w_row(int row) {
     return (row & ~12) | ((row & 4) << 1) | ((row & 8) >> 1);
 }
@@ -237,16 +301,72 @@ __global__ __launch_bounds__(256) void vector_gate_t1(const __nv_bfloat16* __res
     }
     gate = scale_by_divisor(common::warp_reduce_sum(gate), 1.0f, weight.divisor);
     up   = scale_by_divisor(common::warp_reduce_sum(up), 1.0f, weight.divisor);
-    if (!lane) activation[route * I + row] = common::silu(gate) * up;
+    if (!lane) activation[route * I + row] = silu_mul_safe_f32(gate, up);
+}
+
+__device__ __forceinline__ double2 gate_up_fallback_bf16_f64_inline(
+    const __nv_bfloat16* __restrict__ x_bf16, int tok, nvfp4::Matrix weight, int out_r) {
+    const auto* xb = x_bf16 + std::int64_t(tok) * H;
+    double g_acc = 0.0, u_acc = 0.0;
+    for (int g = 0; g < H / 16; ++g) {
+        const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16));
+        const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16 + 8));
+        const uint2 gw = __ldg(reinterpret_cast<const uint2*>(
+            weight.codes + std::int64_t(out_r) * (H / 2) + g * 8));
+        const auto gs  = __ldg(weight.scales + common::nvfp4_scale_byte_offset(out_r, g, H));
+        g_acc          = dot_bf16_k16_f64(g_acc, gw.x, gw.y, gs, x0, x1);
+        const uint2 uw = __ldg(reinterpret_cast<const uint2*>(
+            weight.codes + std::int64_t(out_r + I) * (H / 2) + g * 8));
+        const auto us  = __ldg(weight.scales + common::nvfp4_scale_byte_offset(out_r + I, g, H));
+        u_acc          = dot_bf16_k16_f64(u_acc, uw.x, uw.y, us, x0, x1);
+    }
+    const double inv_div = 1.0 / double(weight.divisor);
+    return make_double2(g_acc * inv_div, u_acc * inv_div);
+}
+
+__device__ __noinline__ double2 gate_up_fallback_bf16_f64(const __nv_bfloat16* __restrict__ x_bf16,
+                                                          int tok, nvfp4::Matrix weight, int out_r) {
+    return gate_up_fallback_bf16_f64_inline(x_bf16, tok, weight, out_r);
+}
+
+__device__ __noinline__ float vector_down_t1_row_f64(const float* __restrict__ activation,
+                                                     const __nv_bfloat16* __restrict__ x_bf16,
+                                                     nvfp4::Matrix gu_w, nvfp4::Matrix down_w,
+                                                     int route, int row, float coeff, int lane) {
+    const float* xp = activation + route * I + lane * 16;
+    const auto code =
+        __ldcs(reinterpret_cast<const uint2*>(down_w.codes + std::int64_t(row) * (I / 2) + lane * 8));
+    const auto sc  = __ldcs(down_w.scales + common::nvfp4_scale_byte_offset(row, lane, I));
+    const half2 s2 = fp8_pair_to_half2(sc, sc);
+    half2 w0[4], w1[4];
+    nvfp4_word_to_half2x4(code.x, s2, w0);
+    nvfp4_word_to_half2x4(code.y, s2, w1);
+    const auto get_x = [&](int idx) -> double {
+        const float v = __ldg(xp + idx);
+        if (__builtin_expect(isfinite(v), true)) return double(v);
+        const double2 gu = gate_up_fallback_bf16_f64_inline(x_bf16, 0, gu_w, lane * 16 + idx);
+        return silu_f64(gu.x) * gu.y;
+    };
+    double sum = 0.0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float2 p0 = __half22float2(w0[j]);
+        const float2 p1 = __half22float2(w1[j]);
+        sum = fma(get_x(j), double(p0.x), fma(get_x(j + 4), double(p0.y), sum));
+        sum = fma(get_x(j + 8), double(p1.x), fma(get_x(j + 12), double(p1.y), sum));
+    }
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
+    return float((sum * double(coeff)) / double(down_w.divisor));
 }
 
 template <int Rows, class Output>
 __global__ __launch_bounds__(K * 32) void vector_down_t1(
-    const float* __restrict__ activation, ExpertMatrixDeviceView gate_up_bank,
-    ExpertMatrixDeviceView down_bank, const int* __restrict__ ids,
-    const float* __restrict__ coefficients, ExpertSubsetKind subset, const int* __restrict__ mask,
-    const __nv_bfloat16* __restrict__ shared_out, const float* __restrict__ shared_beta,
-    Output destination) {
+    const float* __restrict__ activation, const __nv_bfloat16* __restrict__ x_bf16,
+    ExpertMatrixDeviceView gate_up_bank, ExpertMatrixDeviceView down_bank,
+    const int* __restrict__ ids, const float* __restrict__ coefficients, ExpertSubsetKind subset,
+    const int* __restrict__ mask, const __nv_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ shared_beta, Output destination) {
     __shared__ float values[K][Rows];
     const int route = int(threadIdx.x) / 32;
     const int lane  = int(threadIdx.x) & 31;
@@ -263,6 +383,13 @@ __global__ __launch_bounds__(K * 32) void vector_down_t1(
                                 __ldg(reinterpret_cast<const float4*>(xp + 4)),
                                 __ldg(reinterpret_cast<const float4*>(xp + 8)),
                                 __ldg(reinterpret_cast<const float4*>(xp + 12))};
+            bool src_nonfinite = false;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                src_nonfinite |= !isfinite(src[q].x) || !isfinite(src[q].y) || !isfinite(src[q].z) ||
+                                 !isfinite(src[q].w);
+            }
+            const bool any_src_nf = __any_sync(0xffffffffu, src_nonfinite);
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
                 const int row   = int(blockIdx.x) * Rows + r;
@@ -275,8 +402,18 @@ __global__ __launch_bounds__(K * 32) void vector_down_t1(
             const float coeff = coefficients[route];
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
-                sums[r] = scale_down_val(common::warp_reduce_sum(sums[r]), 1.0f, weight.divisor,
-                                         coeff);
+                const float reduced = common::warp_reduce_sum(sums[r]);
+                const float out_v   = scale_down_val(reduced, 1.0f, weight.divisor, coeff);
+                const bool need_f64 =
+                    __any_sync(0xffffffffu, any_src_nf || !isfinite(reduced) || !isfinite(out_v));
+                if (__builtin_expect(need_f64, false)) {
+                    const auto gu_w = nvfp4::resolve<true>(gate_up_bank, expert);
+                    sums[r]         = vector_down_t1_row_f64(activation, x_bf16, gu_w, weight,
+                                                             route, int(blockIdx.x) * Rows + r,
+                                                             coeff, lane);
+                } else {
+                    sums[r] = out_v;
+                }
             }
         }
     }
@@ -384,21 +521,48 @@ __global__ void scan_routes_split(grouped::Groups groups, int* __restrict__ smal
     }
 }
 
+// Exact power-of-2 product prescale for fused FP16 emission:
+// - Products in [2^-20, 4096) scale into [2^-17, 32768) in FP16 (>= 7 explicit mantissa bits,
+//   strictly >= BF16 precision, and 2x headroom below FP16 max 65504).
+// - Any nonzero product < 2^-20 sets bit 31 (kProdUnsafeSmallFlag) so mixed-magnitude assignments
+//   never underflow or lose precision; any max >= 4096 / Inf / NaN also trips cold FP64 fallback.
+constexpr float kProdScale             = 8.0f;
+constexpr float kProdInvScale          = 0.125f;
+constexpr unsigned kProdMaxFallback    = 0x45800000u; // 4096.0f
+constexpr unsigned kProdMinMaxFallback = 0x3d800000u; // 2^-4 (0.0625f, preserves full cancellation precision)
+constexpr unsigned kProdMinSafeSmall   = 0x37000000u; // 2^-17 (scaled >= 2^-14, full 10-bit normal FP16)
+constexpr unsigned kProdUnsafeSmallBit = 0x80000000u;
+
 __device__ __forceinline__ bool prod_max_needs_fallback(unsigned mx) {
-    return (mx >= 0x47000000u) || (mx != 0u && mx < 0x3d800000u);
+    return mx >= kProdMaxFallback || (mx != 0u && mx < kProdMinMaxFallback);
+}
+
+__device__ __forceinline__ unsigned prod_elem_track(float v, unsigned umax) {
+    const unsigned u = __float_as_uint(v) & 0x7fffffffu;
+    umax             = max(umax, u);
+    if (u != 0u && u < kProdMinSafeSmall) umax = kProdUnsafeSmallBit;
+    return umax;
 }
 
 __device__ __forceinline__ void store_prod_fp16_k8_and_max(
     std::uint16_t* __restrict__ product_fp16, unsigned* __restrict__ prod_max, int packed, int r0,
     float4 o0, float4 o1, int lane) {
-    __align__(16) half2 h[4]{__floats2half2_rn(o0.x, o1.x), __floats2half2_rn(o0.y, o1.y),
-                             __floats2half2_rn(o0.z, o1.z), __floats2half2_rn(o0.w, o1.w)};
+    __align__(16) half2 h[4]{
+        __floats2half2_rn(o0.x * kProdScale, o1.x * kProdScale),
+        __floats2half2_rn(o0.y * kProdScale, o1.y * kProdScale),
+        __floats2half2_rn(o0.z * kProdScale, o1.z * kProdScale),
+        __floats2half2_rn(o0.w * kProdScale, o1.w * kProdScale)};
     *reinterpret_cast<uint4*>(product_fp16 + std::int64_t(packed) * I + r0) =
         *reinterpret_cast<const uint4*>(h);
-    unsigned umax = max(max(__float_as_uint(o0.x) & 0x7fffffffu, __float_as_uint(o0.y) & 0x7fffffffu),
-                        max(__float_as_uint(o0.z) & 0x7fffffffu, __float_as_uint(o0.w) & 0x7fffffffu));
-    umax          = max(umax, max(max(__float_as_uint(o1.x) & 0x7fffffffu, __float_as_uint(o1.y) & 0x7fffffffu),
-                                  max(__float_as_uint(o1.z) & 0x7fffffffu, __float_as_uint(o1.w) & 0x7fffffffu)));
+    unsigned umax = 0u;
+    umax          = prod_elem_track(o0.x, umax);
+    umax          = prod_elem_track(o0.y, umax);
+    umax          = prod_elem_track(o0.z, umax);
+    umax          = prod_elem_track(o0.w, umax);
+    umax          = prod_elem_track(o1.x, umax);
+    umax          = prod_elem_track(o1.y, umax);
+    umax          = prod_elem_track(o1.z, umax);
+    umax          = prod_elem_track(o1.w, umax);
     const unsigned gmask = 0xffu << (lane & 24);
     umax                 = max(umax, __shfl_down_sync(gmask, umax, 4, 8));
     umax                 = max(umax, __shfl_down_sync(gmask, umax, 2, 8));
@@ -427,47 +591,29 @@ __global__ void pack_routes(const int* __restrict__ ids, ExpertSubsetKind subset
 
 // ---------- Grouped Decode 2 <= T <= 64 (100%-coalesced 64B K_TILE=128 SMEM-staged Volta HMMA.884) ----------
 
-__device__ __noinline__ float2 gate_up_fallback_bf16(const __nv_bfloat16* __restrict__ x_bf16,
-                                                     int tok, nvfp4::Matrix weight, int out_r) {
-    const auto* xb = x_bf16 + std::int64_t(tok) * H;
-    float g_acc = 0.0f, u_acc = 0.0f;
-    for (int g = 0; g < H / 16; ++g) {
-        const uint4 x0 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16));
-        const uint4 x1 = __ldg(reinterpret_cast<const uint4*>(xb + g * 16 + 8));
-        const uint2 gw = __ldg(reinterpret_cast<const uint2*>(
-            weight.codes + std::int64_t(out_r) * (H / 2) + g * 8));
-        const auto gs  = __ldg(weight.scales + common::nvfp4_scale_byte_offset(out_r, g, H));
-        g_acc          = dot_bf16_k16_fast(g_acc, gw.x, gw.y, gs, x0, x1);
-        const uint2 uw = __ldg(reinterpret_cast<const uint2*>(
-            weight.codes + std::int64_t(out_r + I) * (H / 2) + g * 8));
-        const auto us  = __ldg(weight.scales + common::nvfp4_scale_byte_offset(out_r + I, g, H));
-        u_acc          = dot_bf16_k16_fast(u_acc, uw.x, uw.y, us, x0, x1);
-    }
-    return make_float2(scale_by_divisor(g_acc, 1.0f, weight.divisor),
-                       scale_by_divisor(u_acc, 1.0f, weight.divisor));
+__device__ __noinline__ double gate_up_prod_fallback_f64(const __nv_bfloat16* __restrict__ x_bf16,
+                                                         int tok, nvfp4::Matrix weight, int out_r) {
+    const double2 gu = gate_up_fallback_bf16_f64_inline(x_bf16, tok, weight, out_r);
+    return silu_f64(gu.x) * gu.y;
 }
 
-__device__ __noinline__ float down_fallback_fp32(const float* __restrict__ prod_fp32, int packed,
+__device__ __noinline__ float down_fallback_fp64(const double* __restrict__ prod_fp64, int packed,
                                                  nvfp4::Matrix weight, int out_r, float coeff) {
-    const float* xp = prod_fp32 + std::int64_t(packed) * I;
-    float val       = 0.0f;
+    const double* xp = prod_fp64 + std::int64_t(packed) * I;
+    double val       = 0.0;
     for (int g = 0; g < I / 16; ++g) {
-        const float4 src[4]{__ldg(reinterpret_cast<const float4*>(xp + g * 16)),
-                            __ldg(reinterpret_cast<const float4*>(xp + g * 16 + 4)),
-                            __ldg(reinterpret_cast<const float4*>(xp + g * 16 + 8)),
-                            __ldg(reinterpret_cast<const float4*>(xp + g * 16 + 12))};
         const uint2 dw = __ldg(reinterpret_cast<const uint2*>(
             weight.codes + std::int64_t(out_r) * (I / 2) + g * 8));
         const auto ds  = __ldg(weight.scales + common::nvfp4_scale_byte_offset(out_r, g, I));
-        val            = dot_fp32_k16_fast(val, dw, ds, src);
+        val            = dot_fp64_k16_f64(val, dw, ds, xp + g * 16);
     }
-    return scale_down_val(val, 1.0f, weight.divisor, coeff);
+    return float((val * double(coeff)) / double(weight.divisor));
 }
 
 __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
     const __nv_bfloat16* __restrict__ x_bf16, const std::uint16_t* __restrict__ x_fp16,
     const float* __restrict__ x_scale, const std::uint8_t* __restrict__ x_fallback,
-    ExpertMatrixDeviceView bank, grouped::Groups groups, float* __restrict__ product_fp32,
+    ExpertMatrixDeviceView bank, grouped::Groups groups, double* __restrict__ product_fp64,
     std::uint16_t* __restrict__ product_fp16, unsigned* __restrict__ prod_max) {
     constexpr int TileCols = 8;
     constexpr int RowTiles = I / 16; // 32 tiles of 16 (gate+up = 32 rows/CTA)
@@ -572,14 +718,12 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
         const int col    = tid >> 4;
         const int row_in = tid & 15;
         const int out_r  = row_tile * 16 + row_in;
-        float gate_val = 0.0f, up_val = 0.0f;
-        if (__builtin_expect(s_fb[col] != 0u, false)) {
-            const float2 gu = gate_up_fallback_bf16(x_bf16, s_tokens[col], weight, out_r);
-            gate_val        = gu.x;
-            up_val          = gu.y;
-        } else {
+        bool need_fb   = (s_fb[col] != 0u);
+        float prod_val = 0.0f;
+        if (__builtin_expect(!need_fb, true)) {
             const int gate_e = col * 32 + v100_moe_pcol32(col, row_in);
             const int up_e   = col * 32 + v100_moe_pcol32(col, row_in + 16);
+            float gate_val = 0.0f, up_val = 0.0f;
 #pragma unroll
             for (int w = 0; w < 4; ++w) {
                 gate_val += smem.partial[w][gate_e];
@@ -587,19 +731,36 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
             }
             gate_val = scale_by_divisor(gate_val, s_inv_scale[col], weight.divisor);
             up_val   = scale_by_divisor(up_val, s_inv_scale[col], weight.divisor);
+            if (__builtin_expect(!isfinite(gate_val) || !isfinite(up_val) ||
+                                     (gate_val < -80.0f && up_val != 0.0f),
+                                 false)) {
+                need_fb = true;
+            } else {
+                prod_val = common::silu(gate_val) * up_val;
+                need_fb  = !isfinite(prod_val) ||
+                           (!is_normal_f32(prod_val) && gate_val != 0.0f && up_val != 0.0f);
+            }
         }
-        const float prod_val = common::silu(gate_val) * up_val;
-        const int packed     = s_packed[col];
-        product_fp32[std::int64_t(packed) * I + out_r] = prod_val;
+        double prod_d;
+        if (__builtin_expect(need_fb, false)) {
+            prod_d   = gate_up_prod_fallback_f64(x_bf16, s_tokens[col], weight, out_r);
+            prod_val = float(prod_d);
+        } else {
+            prod_d = double(prod_val);
+        }
+        const int packed                               = s_packed[col];
+        product_fp64[std::int64_t(packed) * I + out_r] = prod_d;
+        const bool prod_underflow                      = (prod_d != 0.0 && prod_val == 0.0f);
 
         const unsigned half_mask = (lane < 16) ? 0x0000ffffu : 0xffff0000u;
         const float partner      = __shfl_down_sync(half_mask, prod_val, 4, 16);
         if ((row_in & 4) == 0) {
             const int pair_idx = row_tile * 8 + ((row_in >> 3) * 4) + (row_in & 3);
             reinterpret_cast<half2*>(product_fp16)[std::int64_t(packed) * (I / 2) + pair_idx] =
-                __floats2half2_rn(prod_val, partner);
+                __floats2half2_rn(prod_val * kProdScale, partner * kProdScale);
         }
-        unsigned umax = __float_as_uint(prod_val) & 0x7fffffffu;
+        unsigned umax = prod_elem_track(prod_val, 0u);
+        if (__builtin_expect(prod_underflow, false)) umax = kProdUnsafeSmallBit;
 #pragma unroll
         for (int off = 8; off > 0; off >>= 1)
             umax = max(umax, __shfl_down_sync(half_mask, umax, off, 16));
@@ -608,7 +769,7 @@ __global__ __launch_bounds__(128, 8) void grouped_gate_up_decode_v100(
 }
 
 __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
-    const float* __restrict__ prod_fp32, const std::uint16_t* __restrict__ prod_fp16,
+    const double* __restrict__ prod_fp64, const std::uint16_t* __restrict__ prod_fp16,
     const unsigned* __restrict__ prod_max, ExpertMatrixDeviceView bank, grouped::Groups groups,
     const float* __restrict__ coefficients, float* __restrict__ routed_sum) {
     constexpr int TileCols = 8;
@@ -655,7 +816,7 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
             s_packed[tid]     = packed;
             s_tokens[tid]     = assign / K;
             s_coeff[tid]      = coefficients[assign];
-            s_fb[tid]         = ((mx >= 0x47000000u) || (mx != 0u && mx < 0x3d800000u)) ? 1u : 0u;
+            s_fb[tid]         = prod_max_needs_fallback(mx) ? 1u : 0u;
         } else {
             s_packed[tid] = -1;
             s_tokens[tid] = 0;
@@ -721,10 +882,10 @@ __global__ __launch_bounds__(128, 8) void grouped_down_decode_v100(
         const int out_r  = row_tile * kBM + row_in;
         float val        = 0.0f;
         if (__builtin_expect(s_fb[col] != 0u, false)) {
-            val = down_fallback_fp32(prod_fp32, s_packed[col], weight, out_r, s_coeff[col]);
+            val = down_fallback_fp64(prod_fp64, s_packed[col], weight, out_r, s_coeff[col]);
         } else {
             const int pe = col * kBM + v100_moe_pcol64(col, row_in);
-            val          = scale_down_val(smem.partial[0][pe] + smem.partial[1][pe], 1.0f,
+            val          = scale_down_val(smem.partial[0][pe] + smem.partial[1][pe], kProdInvScale,
                                           weight.divisor, s_coeff[col]);
         }
         atomicAdd(routed_sum + std::int64_t(s_tokens[col]) * H + out_r, val);
@@ -876,14 +1037,10 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
             const int packed = s_packed[col];
             float4 o0, o1;
             if (__builtin_expect(s_fb[col] != 0u, false)) {
-                const int tok   = s_tokens[col];
-                const auto eval = [&](int out_r) {
-                    const float2 gu = gate_up_fallback_bf16(x_bf16, tok, weight, out_r);
-                    return common::silu(gu.x) * gu.y;
-                };
-                o0 = make_float4(eval(r0 + 0), eval(r0 + 1), eval(r0 + 2), eval(r0 + 3));
-                o1 = make_float4(eval(r0 + 4), eval(r0 + 5), eval(r0 + 6), eval(r0 + 7));
-            } else {
+                if ((lane & 7) == 0) atomicMax(prod_max + packed, kProdUnsafeSmallBit);
+                continue;
+            }
+            {
                 const float* col_s = smem.out_s + col * kBM + k8;
                 const float4 g0    = *reinterpret_cast<const float4*>(col_s);
                 const float4 g1    = *reinterpret_cast<const float4*>(col_s + 4);
@@ -893,25 +1050,25 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn32_v100(
                 const float div    = weight.divisor;
                 float f;
                 if (__builtin_expect(try_hoist_div_scale(inv, div, f), true)) {
-                    o0 = make_float4(v100_silu(g0.x * f) * (u0.x * f),
-                                     v100_silu(g0.y * f) * (u0.y * f),
-                                     v100_silu(g0.z * f) * (u0.z * f),
-                                     v100_silu(g0.w * f) * (u0.w * f));
-                    o1 = make_float4(v100_silu(g1.x * f) * (u1.x * f),
-                                     v100_silu(g1.y * f) * (u1.y * f),
-                                     v100_silu(g1.z * f) * (u1.z * f),
-                                     v100_silu(g1.w * f) * (u1.w * f));
+                    o0 = make_float4(v100_silu_mul_safe(g0.x * f, u0.x * f),
+                                     v100_silu_mul_safe(g0.y * f, u0.y * f),
+                                     v100_silu_mul_safe(g0.z * f, u0.z * f),
+                                     v100_silu_mul_safe(g0.w * f, u0.w * f));
+                    o1 = make_float4(v100_silu_mul_safe(g1.x * f, u1.x * f),
+                                     v100_silu_mul_safe(g1.y * f, u1.y * f),
+                                     v100_silu_mul_safe(g1.z * f, u1.z * f),
+                                     v100_silu_mul_safe(g1.w * f, u1.w * f));
                 } else {
                     o0 = make_float4(
-                        common::silu(scale_by_divisor(g0.x, inv, div)) * scale_by_divisor(u0.x, inv, div),
-                        common::silu(scale_by_divisor(g0.y, inv, div)) * scale_by_divisor(u0.y, inv, div),
-                        common::silu(scale_by_divisor(g0.z, inv, div)) * scale_by_divisor(u0.z, inv, div),
-                        common::silu(scale_by_divisor(g0.w, inv, div)) * scale_by_divisor(u0.w, inv, div));
+                        silu_mul_safe_f32(scale_by_divisor(g0.x, inv, div), scale_by_divisor(u0.x, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g0.y, inv, div), scale_by_divisor(u0.y, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g0.z, inv, div), scale_by_divisor(u0.z, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g0.w, inv, div), scale_by_divisor(u0.w, inv, div)));
                     o1 = make_float4(
-                        common::silu(scale_by_divisor(g1.x, inv, div)) * scale_by_divisor(u1.x, inv, div),
-                        common::silu(scale_by_divisor(g1.y, inv, div)) * scale_by_divisor(u1.y, inv, div),
-                        common::silu(scale_by_divisor(g1.z, inv, div)) * scale_by_divisor(u1.z, inv, div),
-                        common::silu(scale_by_divisor(g1.w, inv, div)) * scale_by_divisor(u1.w, inv, div));
+                        silu_mul_safe_f32(scale_by_divisor(g1.x, inv, div), scale_by_divisor(u1.x, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g1.y, inv, div), scale_by_divisor(u1.y, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g1.z, inv, div), scale_by_divisor(u1.z, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g1.w, inv, div), scale_by_divisor(u1.w, inv, div)));
                 }
             }
             store_prod_fp16_k8_and_max(product_fp16, prod_max, packed, r0, o0, o1, lane);
@@ -979,8 +1136,8 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
                 const float cval = coefficients[assign];
                 float f;
                 std::uint8_t fb  = prod_max_needs_fallback(prod_max[packed]) ? 1u : 0u;
-                if (__builtin_expect(fb != 0u, false)) *any_fb = 1u;
-                if (!try_hoist_down_scale(1.0f, cval, weight.divisor, f)) fb |= 2u;
+                if (__builtin_expect(fb != 0u, false)) atomicExch(any_fb, 1u);
+                if (!try_hoist_down_scale(kProdInvScale, cval, weight.divisor, f)) fb |= 2u;
                 s_coeff[tid] = cval;
                 s_scale[tid] = f;
                 s_fb[tid]    = fb;
@@ -1068,7 +1225,7 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn32_v100(
             const int rr    = e & 127;
             const int out_r = row_tile * kBM + rr;
             const float val = __builtin_expect((s_fb[col] & 2u) != 0u, false)
-                                  ? scale_down_val(smem.out_s[e], 1.0f, weight.divisor, s_coeff[col])
+                                  ? scale_down_val(smem.out_s[e], kProdInvScale, weight.divisor, s_coeff[col])
                                   : (smem.out_s[e] * s_scale[col]);
             atomicAdd(routed_sum + std::int64_t(s_tokens[col]) * H + out_r, val);
         }
@@ -1176,8 +1333,8 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
                 const float cval = coefficients[assign];
                 float f;
                 std::uint8_t fb = prod_max_needs_fallback(prod_max_in[packed]) ? 1u : 0u;
-                if (__builtin_expect(fb != 0u, false)) *any_fb = 1u;
-                if (!try_hoist_down_scale(1.0f, cval, weight.divisor, f)) fb |= 2u;
+                if (__builtin_expect(fb != 0u, false)) atomicExch(any_fb, 1u);
+                if (!try_hoist_down_scale(kProdInvScale, cval, weight.divisor, f)) fb |= 2u;
                 smem.s_coeff[tid] = cval;
                 smem.s_scale[tid] = f;
                 smem.s_fb[tid]    = fb;
@@ -1456,14 +1613,10 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
             const int packed = smem.s_packed[col];
             float4 o0, o1;
             if (__builtin_expect(smem.s_fb[col] != 0u, false)) {
-                const int tok   = smem.s_tokens[col];
-                const auto eval = [&](int out_r) {
-                    const float2 gu = gate_up_fallback_bf16(x_bf16, tok, weight, out_r);
-                    return common::silu(gu.x) * gu.y;
-                };
-                o0 = make_float4(eval(r0 + 0), eval(r0 + 1), eval(r0 + 2), eval(r0 + 3));
-                o1 = make_float4(eval(r0 + 4), eval(r0 + 5), eval(r0 + 6), eval(r0 + 7));
-            } else {
+                if ((lane & 7) == 0) atomicMax(prod_max_out + packed, kProdUnsafeSmallBit);
+                continue;
+            }
+            {
                 const float* col_s = smem.Cs + col * kCLd + k8;
                 const float4 g0    = *reinterpret_cast<const float4*>(col_s);
                 const float4 g1    = *reinterpret_cast<const float4*>(col_s + 4);
@@ -1473,25 +1626,25 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
                 const float div    = weight.divisor;
                 float f;
                 if (__builtin_expect(try_hoist_div_scale(inv, div, f), true)) {
-                    o0 = make_float4(v100_silu(g0.x * f) * (u0.x * f),
-                                     v100_silu(g0.y * f) * (u0.y * f),
-                                     v100_silu(g0.z * f) * (u0.z * f),
-                                     v100_silu(g0.w * f) * (u0.w * f));
-                    o1 = make_float4(v100_silu(g1.x * f) * (u1.x * f),
-                                     v100_silu(g1.y * f) * (u1.y * f),
-                                     v100_silu(g1.z * f) * (u1.z * f),
-                                     v100_silu(g1.w * f) * (u1.w * f));
+                    o0 = make_float4(v100_silu_mul_safe(g0.x * f, u0.x * f),
+                                     v100_silu_mul_safe(g0.y * f, u0.y * f),
+                                     v100_silu_mul_safe(g0.z * f, u0.z * f),
+                                     v100_silu_mul_safe(g0.w * f, u0.w * f));
+                    o1 = make_float4(v100_silu_mul_safe(g1.x * f, u1.x * f),
+                                     v100_silu_mul_safe(g1.y * f, u1.y * f),
+                                     v100_silu_mul_safe(g1.z * f, u1.z * f),
+                                     v100_silu_mul_safe(g1.w * f, u1.w * f));
                 } else {
                     o0 = make_float4(
-                        common::silu(scale_by_divisor(g0.x, inv, div)) * scale_by_divisor(u0.x, inv, div),
-                        common::silu(scale_by_divisor(g0.y, inv, div)) * scale_by_divisor(u0.y, inv, div),
-                        common::silu(scale_by_divisor(g0.z, inv, div)) * scale_by_divisor(u0.z, inv, div),
-                        common::silu(scale_by_divisor(g0.w, inv, div)) * scale_by_divisor(u0.w, inv, div));
+                        silu_mul_safe_f32(scale_by_divisor(g0.x, inv, div), scale_by_divisor(u0.x, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g0.y, inv, div), scale_by_divisor(u0.y, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g0.z, inv, div), scale_by_divisor(u0.z, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g0.w, inv, div), scale_by_divisor(u0.w, inv, div)));
                     o1 = make_float4(
-                        common::silu(scale_by_divisor(g1.x, inv, div)) * scale_by_divisor(u1.x, inv, div),
-                        common::silu(scale_by_divisor(g1.y, inv, div)) * scale_by_divisor(u1.y, inv, div),
-                        common::silu(scale_by_divisor(g1.z, inv, div)) * scale_by_divisor(u1.z, inv, div),
-                        common::silu(scale_by_divisor(g1.w, inv, div)) * scale_by_divisor(u1.w, inv, div));
+                        silu_mul_safe_f32(scale_by_divisor(g1.x, inv, div), scale_by_divisor(u1.x, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g1.y, inv, div), scale_by_divisor(u1.y, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g1.z, inv, div), scale_by_divisor(u1.z, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g1.w, inv, div), scale_by_divisor(u1.w, inv, div)));
                 }
             }
             store_prod_fp16_k8_and_max(product_fp16_out, prod_max_out, packed, r0, o0, o1, lane);
@@ -1503,7 +1656,7 @@ __global__ __launch_bounds__(256, 1) void grouped_prefill_rs128_v100(
             const int rr    = e & 127;
             const int out_r = row_tile * kBM + rr;
             const float val = __builtin_expect((smem.s_fb[col] & 2u) != 0u, false)
-                                  ? scale_down_val(smem.Cs[col * kCLd + rr], 1.0f, weight.divisor,
+                                  ? scale_down_val(smem.Cs[col * kCLd + rr], kProdInvScale, weight.divisor,
                                                    smem.s_coeff[col])
                                   : (smem.Cs[col * kCLd + rr] * smem.s_scale[col]);
             atomicAdd(routed_sum + std::int64_t(smem.s_tokens[col]) * H + out_r, val);
@@ -1663,14 +1816,10 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
             const int packed = s_packed[col];
             float4 o0, o1;
             if (__builtin_expect(s_fb[col] != 0u, false)) {
-                const int tok   = s_tokens[col];
-                const auto eval = [&](int out_r) {
-                    const float2 gu = gate_up_fallback_bf16(x_bf16, tok, weight, out_r);
-                    return common::silu(gu.x) * gu.y;
-                };
-                o0 = make_float4(eval(r0 + 0), eval(r0 + 1), eval(r0 + 2), eval(r0 + 3));
-                o1 = make_float4(eval(r0 + 4), eval(r0 + 5), eval(r0 + 6), eval(r0 + 7));
-            } else {
+                if ((lane & 7) == 0) atomicMax(prod_max + packed, kProdUnsafeSmallBit);
+                continue;
+            }
+            {
                 const float* col_s = smem.out_s + col * kBM + k8;
                 const float4 g0    = *reinterpret_cast<const float4*>(col_s);
                 const float4 g1    = *reinterpret_cast<const float4*>(col_s + 4);
@@ -1680,25 +1829,25 @@ __global__ __launch_bounds__(256, 2) void grouped_gate_up_prefill_bn64_v100(
                 const float div    = weight.divisor;
                 float f;
                 if (__builtin_expect(try_hoist_div_scale(inv, div, f), true)) {
-                    o0 = make_float4(v100_silu(g0.x * f) * (u0.x * f),
-                                     v100_silu(g0.y * f) * (u0.y * f),
-                                     v100_silu(g0.z * f) * (u0.z * f),
-                                     v100_silu(g0.w * f) * (u0.w * f));
-                    o1 = make_float4(v100_silu(g1.x * f) * (u1.x * f),
-                                     v100_silu(g1.y * f) * (u1.y * f),
-                                     v100_silu(g1.z * f) * (u1.z * f),
-                                     v100_silu(g1.w * f) * (u1.w * f));
+                    o0 = make_float4(v100_silu_mul_safe(g0.x * f, u0.x * f),
+                                     v100_silu_mul_safe(g0.y * f, u0.y * f),
+                                     v100_silu_mul_safe(g0.z * f, u0.z * f),
+                                     v100_silu_mul_safe(g0.w * f, u0.w * f));
+                    o1 = make_float4(v100_silu_mul_safe(g1.x * f, u1.x * f),
+                                     v100_silu_mul_safe(g1.y * f, u1.y * f),
+                                     v100_silu_mul_safe(g1.z * f, u1.z * f),
+                                     v100_silu_mul_safe(g1.w * f, u1.w * f));
                 } else {
                     o0 = make_float4(
-                        common::silu(scale_by_divisor(g0.x, inv, div)) * scale_by_divisor(u0.x, inv, div),
-                        common::silu(scale_by_divisor(g0.y, inv, div)) * scale_by_divisor(u0.y, inv, div),
-                        common::silu(scale_by_divisor(g0.z, inv, div)) * scale_by_divisor(u0.z, inv, div),
-                        common::silu(scale_by_divisor(g0.w, inv, div)) * scale_by_divisor(u0.w, inv, div));
+                        silu_mul_safe_f32(scale_by_divisor(g0.x, inv, div), scale_by_divisor(u0.x, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g0.y, inv, div), scale_by_divisor(u0.y, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g0.z, inv, div), scale_by_divisor(u0.z, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g0.w, inv, div), scale_by_divisor(u0.w, inv, div)));
                     o1 = make_float4(
-                        common::silu(scale_by_divisor(g1.x, inv, div)) * scale_by_divisor(u1.x, inv, div),
-                        common::silu(scale_by_divisor(g1.y, inv, div)) * scale_by_divisor(u1.y, inv, div),
-                        common::silu(scale_by_divisor(g1.z, inv, div)) * scale_by_divisor(u1.z, inv, div),
-                        common::silu(scale_by_divisor(g1.w, inv, div)) * scale_by_divisor(u1.w, inv, div));
+                        silu_mul_safe_f32(scale_by_divisor(g1.x, inv, div), scale_by_divisor(u1.x, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g1.y, inv, div), scale_by_divisor(u1.y, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g1.z, inv, div), scale_by_divisor(u1.z, inv, div)),
+                        silu_mul_safe_f32(scale_by_divisor(g1.w, inv, div), scale_by_divisor(u1.w, inv, div)));
                 }
             }
             store_prod_fp16_k8_and_max(product_fp16, prod_max, packed, r0, o0, o1, lane);
@@ -1766,8 +1915,8 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn64_v100(
                 const float cval = coefficients[assign];
                 float f;
                 std::uint8_t fb = prod_max_needs_fallback(prod_max[packed]) ? 1u : 0u;
-                if (__builtin_expect(fb != 0u, false)) *any_fb = 1u;
-                if (!try_hoist_down_scale(1.0f, cval, weight.divisor, f)) fb |= 2u;
+                if (__builtin_expect(fb != 0u, false)) atomicExch(any_fb, 1u);
+                if (!try_hoist_down_scale(kProdInvScale, cval, weight.divisor, f)) fb |= 2u;
                 s_coeff[tid] = cval;
                 s_scale[tid] = f;
                 s_fb[tid]    = fb;
@@ -1864,7 +2013,7 @@ __global__ __launch_bounds__(256, 2) void grouped_down_prefill_bn64_v100(
             const int rr    = e & 127;
             const int out_r = row_tile * kBM + rr;
             const float val = __builtin_expect((s_fb[col] & 2u) != 0u, false)
-                                  ? scale_down_val(smem.out_s[e], 1.0f, weight.divisor, s_coeff[col])
+                                  ? scale_down_val(smem.out_s[e], kProdInvScale, weight.divisor, s_coeff[col])
                                   : (smem.out_s[e] * s_scale[col]);
             atomicAdd(routed_sum + std::int64_t(s_tokens[col]) * H + out_r, val);
         }
@@ -1882,7 +2031,7 @@ __global__ __launch_bounds__(256, 2) void grouped_down_fallback_v100(
     ExpertMatrixDeviceView down_bank, grouped::Groups groups,
     const float* __restrict__ coefficients, float* __restrict__ routed_sum) {
     if (__builtin_expect(*any_fb == 0u, true)) return;
-    __shared__ float s_prod[I];
+    __shared__ double s_prod[I];
     const int total_packed = groups.offsets[E];
     const int tid          = int(threadIdx.x);
     for (int packed = int(blockIdx.x); packed < total_packed; packed += int(gridDim.x)) {
@@ -1902,25 +2051,21 @@ __global__ __launch_bounds__(256, 2) void grouped_down_fallback_v100(
         const auto gu_w   = nvfp4::resolve<true>(gate_up_bank, expert);
         const auto dn_w   = nvfp4::resolve<true>(down_bank, expert);
         for (int out_r = tid; out_r < I; out_r += 256) {
-            const float2 gu = gate_up_fallback_bf16(x_bf16, tok, gu_w, out_r);
-            s_prod[out_r]   = common::silu(gu.x) * gu.y;
+            const double2 gu = gate_up_fallback_bf16_f64(x_bf16, tok, gu_w, out_r);
+            s_prod[out_r]    = silu_f64(gu.x) * gu.y;
         }
         __syncthreads();
         for (int out_r = tid; out_r < H; out_r += 256) {
-            float val = 0.0f;
+            double val = 0.0;
             for (int g = 0; g < I / 16; ++g) {
-                const float4 src[4]{*reinterpret_cast<const float4*>(s_prod + g * 16),
-                                    *reinterpret_cast<const float4*>(s_prod + g * 16 + 4),
-                                    *reinterpret_cast<const float4*>(s_prod + g * 16 + 8),
-                                    *reinterpret_cast<const float4*>(s_prod + g * 16 + 12)};
                 const uint2 dw = __ldg(reinterpret_cast<const uint2*>(
                     dn_w.codes + std::int64_t(out_r) * (I / 2) + g * 8));
                 const auto ds =
                     __ldg(dn_w.scales + common::nvfp4_scale_byte_offset(out_r, g, I));
-                val = dot_fp32_k16_fast(val, dw, ds, src);
+                val = dot_fp64_k16_f64(val, dw, ds, s_prod + g * 16);
             }
-            val = scale_down_val(val, 1.0f, dn_w.divisor, coeff);
-            atomicAdd(routed_sum + std::int64_t(tok) * H + out_r, val);
+            const float out_val = float((val * double(coeff)) / double(dn_w.divisor));
+            atomicAdd(routed_sum + std::int64_t(tok) * H + out_r, out_val);
         }
         __syncthreads();
     }
@@ -2026,19 +2171,34 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
         const auto* row   = x_all + std::int64_t(g_tok) * H;
         const uint4 pv    = __ldg(reinterpret_cast<const uint4*>(row + tid * 8));
         const unsigned w[4]{pv.x, pv.y, pv.z, pv.w};
-        unsigned largest = 0u;
+        unsigned largest  = 0u;
+        unsigned smallest = 0x7fffu;
 #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            largest = max(largest, max(w[j] & 0x7fffu, (w[j] >> 16) & 0x7fffu));
+        for (int j = 0; j < 4; ++j) {
+            const unsigned lo = w[j] & 0x7fffu;
+            const unsigned hi = (w[j] >> 16) & 0x7fffu;
+            largest           = max(largest, max(lo, hi));
+            smallest          = min(smallest, min(lo ? lo : 0x7fffu, hi ? hi : 0x7fffu));
+        }
 #pragma unroll
-        for (int d = 16; d > 0; d >>= 1)
-            largest = max(largest, __shfl_xor_sync(0xffffffffu, largest, d));
+        for (int d = 16; d > 0; d >>= 1) {
+            largest  = max(largest, __shfl_xor_sync(0xffffffffu, largest, d));
+            smallest = min(smallest, __shfl_xor_sync(0xffffffffu, smallest, d));
+        }
         __shared__ unsigned s_prep_max[kWarps];
-        if (lane == 0) s_prep_max[warp] = largest;
+        __shared__ unsigned s_prep_min[kWarps];
+        if (lane == 0) {
+            s_prep_max[warp] = largest;
+            s_prep_min[warp] = smallest;
+        }
         __syncthreads();
-        largest = 0u;
+        largest  = 0u;
+        smallest = 0x7fffu;
 #pragma unroll
-        for (int wi = 0; wi < kWarps; ++wi) largest = max(largest, s_prep_max[wi]);
+        for (int wi = 0; wi < kWarps; ++wi) {
+            largest  = max(largest, s_prep_max[wi]);
+            smallest = min(smallest, s_prep_min[wi]);
+        }
 
         float scale = 1.0f;
         bool fb     = false;
@@ -2048,7 +2208,8 @@ __global__ __launch_bounds__(256, 2) void v100_decode_control_shared_kernel(
             const int exp_max = int(largest >> 7) - 127;
             const int shift   = min(120, max(-120, 15 - exp_max));
             scale             = __uint_as_float(unsigned(shift + 127) << 23);
-            if (exp_max + shift > 15 || exp_max + shift < -10) fb = true;
+            if (exp_max + shift > 15 || smallest < 128u || int(smallest >> 7) + shift < 110)
+                fb = true;
         }
         if (tid == 0) {
             x_scale[g_tok]    = scale;
@@ -2559,19 +2720,28 @@ void run_shared(const Tensor& x, const ScaledSwiGLUTerm& term, const Storage& s,
 struct SharedSideStreamJoin {
     std::unique_lock<std::mutex> lock;
     cudaStream_t main_stream = nullptr;
+    cudaStream_t side_stream = nullptr;
     cudaEvent_t ev_join      = nullptr;
     bool active              = false;
 
     void join() {
         if (!active) return;
+        const cudaError_t err = cudaStreamWaitEvent(main_stream, ev_join, 0);
+        if (err != cudaSuccess) {
+            if (side_stream) (void)cudaStreamSynchronize(side_stream);
+            active = false;
+            if (lock.owns_lock()) lock.unlock();
+            CUDA_CHECK(err);
+        }
         active = false;
-        CUDA_CHECK(cudaStreamWaitEvent(main_stream, ev_join, 0));
         if (lock.owns_lock()) lock.unlock();
     }
 
     ~SharedSideStreamJoin() noexcept {
         if (active) {
-            (void)cudaStreamWaitEvent(main_stream, ev_join, 0);
+            if (cudaStreamWaitEvent(main_stream, ev_join, 0) != cudaSuccess && side_stream) {
+                (void)cudaStreamSynchronize(side_stream);
+            }
             active = false;
         }
     }
@@ -2608,13 +2778,15 @@ void launch_shared_async(const Tensor& x, const ScaledSwiGLUTerm& term, const St
                         run_shared(x, term, s, slot.stream);
                         CUDA_CHECK(cudaEventRecord(slot.ev_join, slot.stream));
                     } catch (...) {
-                        if (cudaEventRecord(slot.ev_join, slot.stream) == cudaSuccess) {
-                            (void)cudaStreamWaitEvent(main_stream, slot.ev_join, 0);
+                        if (cudaEventRecord(slot.ev_join, slot.stream) != cudaSuccess ||
+                            cudaStreamWaitEvent(main_stream, slot.ev_join, 0) != cudaSuccess) {
+                            (void)cudaStreamSynchronize(slot.stream);
                         }
                         throw;
                     }
                     join_guard.lock        = std::move(lock);
                     join_guard.main_stream = main_stream;
+                    join_guard.side_stream = slot.stream;
                     join_guard.ev_join     = slot.ev_join;
                     join_guard.active      = true;
                     return;
@@ -2744,8 +2916,8 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
             [&](auto output) {
                 constexpr int rows = 4;
                 vector_down_t1<rows><<<dim3(H / rows, 1), K * 32, 0, stream>>>(
-                    s.activation_fp32, experts.bank.gate_up, experts.bank.down, ids, coefficients,
-                    subset.kind, mask, shared_out, shared_beta, output);
+                    s.activation_fp32, input, experts.bank.gate_up, experts.bank.down, ids,
+                    coefficients, subset.kind, mask, shared_out, shared_beta, output);
             },
             validity);
         CUDA_CHECK(cudaGetLastError());
@@ -2782,7 +2954,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
                 prod_max, s.product_any_fb, assignments);
         }
 
-        v100::prepare_bf16_to_fp16<H, false>
+        v100::prepare_bf16_to_fp16<H, true>
             <<<tokens, 128, 0, stream>>>(input, s.x_fp16, s.x_scale, s.x_fallback, tokens);
     }
 
@@ -2794,7 +2966,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
         }
         const int blocks = max_jobs * (I / 16);
         grouped_gate_up_decode_v100<<<blocks, 128, 0, stream>>>(
-            input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp32,
+            input, s.x_fp16, s.x_scale, s.x_fallback, experts.bank.gate_up, g, s.product_fp64,
             s.product_fp16, prod_max);
     } else {
         ensure_static_smem_carveout();
@@ -2831,7 +3003,7 @@ void launch(const Tensor& x, const SwiGLUProfile&, const CudaSwiGLUExperts& expe
     if (cols == 8) {
         const int blocks = max_jobs * (H / 64);
         grouped_down_decode_v100<<<blocks, 128, 0, stream>>>(
-            s.product_fp32, s.product_fp16, prod_max, experts.bank.down, g, coefficients,
+            s.product_fp64, s.product_fp16, prod_max, experts.bank.down, g, coefficients,
             s.experts.routed_sum);
     } else if (use_split) {
         constexpr int rs_bytes = int(sizeof(MoERs128Storage));

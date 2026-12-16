@@ -116,7 +116,20 @@ __global__ __launch_bounds__(Rows == 16 ? 256 : 128,
                 const int row = row0 + (wm * MT + m) * 16 + (lane >> 2) + (v / 2) * 8;
                 const int col = token0 + (wn * NT + n) * 8 + (lane & 3) * 2 + (v & 1);
                 if (row < Shape::control_rows && col < tokens) {
-                    scores[static_cast<std::int64_t>(col) * Shape::score_rows + row] = acc[m][n][v];
+                    float val = acc[m][n][v];
+#if NINFER_TARGET_V100
+                    if (__builtin_expect(!isfinite(val), false)) {
+                        double sum     = 0.0;
+                        const auto* wr = weight + static_cast<std::int64_t>(row) * Shape::hidden;
+                        const auto* xr = x + static_cast<std::int64_t>(col) * Shape::hidden;
+                        for (int k = 0; k < Shape::hidden; ++k) {
+                            sum = fma(static_cast<double>(__bfloat162float(wr[k])),
+                                      static_cast<double>(__bfloat162float(xr[k])), sum);
+                        }
+                        val = static_cast<float>(sum);
+                    }
+#endif
+                    scores[static_cast<std::int64_t>(col) * Shape::score_rows + row] = val;
                 }
             }
         }

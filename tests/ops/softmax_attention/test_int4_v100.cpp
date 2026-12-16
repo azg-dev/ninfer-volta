@@ -164,10 +164,12 @@ struct Int4PagedCacheHarness {
         CUDA_CHECK(cudaMemset(storage_buf.data, 0, total_pages * page_layout.page_bytes));
         page_table_dev = owned.arena.alloc(DType::I64, {pages, rows});
         page_table_host.resize(total_pages);
-        // Scramble physical page order so non-contiguous page tables are always exercised.
+        // Scramble physical page order with a stride coprime to `pages` so every logical page is unique.
+        int stride = 7;
+        while (std::gcd(stride, pages) != 1) ++stride;
         for (int r = 0; r < rows; ++r) {
             for (int p = 0; p < pages; ++p) {
-                const int phys = r * pages + ((p * 7 + 3) % pages);
+                const int phys = r * pages + ((p * stride + 3) % pages);
                 page_table_host[r * pages + p] =
                     static_cast<std::int64_t>(phys) * page_layout.page_bytes;
             }
@@ -279,6 +281,10 @@ void check_close(const char* label, const std::vector<__nv_bfloat16>& got_bf,
     for (std::size_t i = 0; i < ref.size(); ++i) {
         const double g = __bfloat162float(got_bf[i]);
         const double r = ref[i];
+        if (!std::isfinite(g) || !std::isfinite(r)) {
+            throw std::runtime_error(std::string(label) + ": non-finite value at idx " +
+                                     std::to_string(i));
+        }
         const double e = std::fabs(g - r);
         max_abs        = std::max(max_abs, e);
         num += e * e;
@@ -286,7 +292,8 @@ void check_close(const char* label, const std::vector<__nv_bfloat16>& got_bf,
     }
     const double rel_l2 = den > 0.0 ? std::sqrt(num / den) : std::sqrt(num);
     std::printf("  [%s] max_abs=%.5f rel_l2=%.5f\n", label, max_abs, rel_l2);
-    if (max_abs > max_abs_tol || rel_l2 > rel_l2_tol) {
+    if (!std::isfinite(max_abs) || !std::isfinite(rel_l2) || max_abs > max_abs_tol ||
+        rel_l2 > rel_l2_tol) {
         throw std::runtime_error(std::string(label) + ": tolerance exceeded");
     }
 }
@@ -444,7 +451,7 @@ void run_multibatch_and_ragged_suite(const DeviceContext& ctx) {
 
     const std::size_t ws_bytes = std::max(
         causal_softmax_attention_workspace_capacity_bytes(
-            geom, KvCacheStorage::Int4Group32, ContextBucketRange{bucket}, 2, 1, 8, sms),
+            geom, KvCacheStorage::Int4Group32, ContextBucketRange{bucket}, 2, 1, 16, sms),
         causal_softmax_attention_ragged_workspace_capacity_bytes(
             geom, KvCacheStorage::Int4Group32, ContextBucketRange{bucket}, 1, 1024, 1, 2, sms));
     OwnedArena owned_ws(dev, ws_bytes + 64 * 1024 * 1024);
@@ -510,14 +517,18 @@ void run_multibatch_and_ragged_suite(const DeviceContext& ctx) {
                     ref1, 0.015, 0.005);
     }
 
-    // Batched B=2 decode W=1 & verify W=8 (both live, AND with row 1 inert valid=0!).
-    for (int width : {1, 8}) {
+    // Batched B=2 decode W=1, verify W=8, AND Flash-family W=9 & W=16 (both live, AND row 1 inert!).
+    int cursor0 = 520;
+    int cursor1 = 95;
+    for (int width : {1, 8, 9, 16}) {
         for (bool inert_row1 : {false, true}) {
             auto q_h = rand_bf16(rng, static_cast<std::size_t>(2 * width) * q_heads * kD);
             auto k_h = rand_bf16(rng, static_cast<std::size_t>(2 * width) * kv_heads * kD);
             auto v_h = rand_bf16(rng, static_cast<std::size_t>(2 * width) * kv_heads * kD);
-            const int base0 = inert_row1 ? (width == 1 ? 521 : 530) : (width == 1 ? 520 : 522);
-            const int base1 = (width == 1 ? 95 : 96);
+            const int base0 = cursor0;
+            const int base1 = cursor1;
+            cursor0 += width;
+            if (!inert_row1) cursor1 += width;
             std::vector<std::int32_t> pos_h(2 * width, -1);
             for (int w = 0; w < width; ++w) {
                 pos_h[w] = base0 + w;
@@ -538,6 +549,8 @@ void run_multibatch_and_ragged_suite(const DeviceContext& ctx) {
             Tensor vc_d = workspace.alloc(DType::I32, {2});
             Tensor r_d  = workspace.alloc(DType::I32, {2});
             Tensor o_d  = workspace.alloc(DType::BF16, {kD, q_heads, width, 2});
+            // Pre-poison output buffer so dropped batch rows / unwritten inert rows are caught.
+            CUDA_CHECK(cudaMemsetAsync(o_d.data, 0x7f, q_h.size() * 2, stream));
             CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_h.data(), q_h.size() * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(k_d.data, k_h.data(), k_h.size() * 2, cudaMemcpyHostToDevice, stream));
             CUDA_CHECK(cudaMemcpyAsync(v_d.data, v_h.data(), v_h.size() * 2, cudaMemcpyHostToDevice, stream));
@@ -1184,6 +1197,1266 @@ void run_qsa_int4_suite(const DeviceContext& ctx) {
     }
 }
 
+void run_hardening_regression_suite(const DeviceContext& ctx) {
+    const Device dev          = ctx.device();
+    const int sms             = ctx.multiprocessor_count();
+    const cudaStream_t stream = ctx.stream();
+    const auto exec           = ctx.execution_view();
+    const float scale         = 1.0f / std::sqrt(static_cast<float>(kD));
+    std::printf("\n=== INT4 Hardening Regression Suite (RHT overflow, bucket profile, empty write, alignment) ===\n");
+
+    // 1. Graph profile distinctness across context buckets for Tiled INT4 (B=1, W=9: K2 vs K8).
+    {
+        const AttentionHeadGeometry geom{kD, 24, 4};
+        const auto p_k2 = causal_softmax_attention_graph_profile(
+            geom, KvCacheStorage::Int4Group32, ContextBucket::K2, 1, 9, sms, true, false);
+        const auto p_k8 = causal_softmax_attention_graph_profile(
+            geom, KvCacheStorage::Int4Group32, ContextBucket::K8, 1, 9, sms, true, false);
+        if (p_k2 == p_k8) {
+            throw std::runtime_error("INT4 Flash graph profile collided between K2 and K8 at B=1, W=9");
+        }
+        std::printf("  [graph-profile K2!=K8 W=9] OK\n");
+    }
+
+    // 2. Large finite RHT operands (V = 8192 * RHT_sign -> rotated coeff 131072, FP16 scale 18720 -> 7*sc > 65504)
+    //    across dense direct (W=1), dense staged (W=4), dense Flash (W=9).
+    {
+        const int q_heads = 24, kv_heads = 4;
+        const AttentionHeadGeometry geom{kD, q_heads, kv_heads};
+        Int4PagedCacheHarness cache(dev, kv_heads, 4, 1);
+        const std::size_t ws_bytes = std::max<std::size_t>(
+            64ull << 20,
+            causal_softmax_attention_workspace_capacity_bytes(
+                geom, KvCacheStorage::Int4Group32,
+                ContextBucketRange{ContextBucket::K2, ContextBucket::K2}, 1, 1, 16, sms));
+        OwnedArena owned_ws(dev, ws_bytes + (32ull << 20));
+        MemoryArena& ws = owned_ws.arena;
+
+        auto make_rht_aligned = [&](int count, float mag) {
+            std::vector<__nv_bfloat16> buf(static_cast<std::size_t>(count) * kD);
+            for (int r = 0; r < count; ++r) {
+                for (int d = 0; d < kD; ++d) {
+                    const float s = rht_sign_is_neg(d) ? -mag : mag;
+                    buf[static_cast<std::size_t>(r) * kD + d] = __float2bfloat16_rn(s);
+                }
+            }
+            return buf;
+        };
+
+        CpuOracleRow oracle(kv_heads, 256);
+        int pos_cur = 0;
+        for (int width : {1, 4, 9}) {
+            auto q_h = make_rht_aligned(width * q_heads, 8192.0f);
+            auto k_h = make_rht_aligned(width * kv_heads, 8192.0f);
+            auto v_h = make_rht_aligned(width * kv_heads, 8192.0f);
+            std::vector<std::int32_t> pos_h(width);
+            for (int w = 0; w < width; ++w) {
+                pos_h[w] = pos_cur + w;
+                oracle.write_token(pos_cur + w, k_h, v_h, w);
+            }
+            pos_cur += width;
+            auto scope = ws.scope();
+            Tensor q_d = ws.alloc(DType::BF16, {kD, q_heads, width, 1});
+            Tensor k_d = ws.alloc(DType::BF16, {kD, kv_heads, width, 1});
+            Tensor v_d = ws.alloc(DType::BF16, {kD, kv_heads, width, 1});
+            Tensor p_d = ws.alloc(DType::I32, {width, 1});
+            Tensor r_d = ws.alloc(DType::I32, {1});
+            Tensor o_d = ws.alloc(DType::BF16, {kD, q_heads, width, 1});
+            std::int32_t row0 = 0;
+            CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_h.data(), q_h.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(k_d.data, k_h.data(), k_h.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(v_d.data, v_h.data(), v_h.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(p_d.data, pos_h.data(), pos_h.size() * 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+            causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                     cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+            std::vector<__nv_bfloat16> o_h(q_h.size());
+            CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> ref;
+            oracle.attention(q_h, width - 1, pos_h[width - 1], q_heads, scale, ref);
+            const std::size_t off = static_cast<std::size_t>(width - 1) * q_heads * kD;
+            check_close(("Dense large-RHT W=" + std::to_string(width)).c_str(),
+                        std::vector<__nv_bfloat16>(o_h.begin() + off, o_h.begin() + off + q_heads * kD),
+                        ref, 64.0, 0.01);
+        }
+    }
+
+    // 3. Large finite RHT operands on QSA sparse GQA (Q=K=V=8192*RHT_sign, gate=0 -> sigmoid=0.5).
+    {
+        const int q_heads = 16, kv_heads = 2;
+        const int T = 4;
+        QsaInt4Harness harness(dev, 4, 1);
+        OwnedArena owned_ws(dev, 64ull << 20);
+        MemoryArena& ws = owned_ws.arena;
+        std::vector<std::vector<double>> k_rot(T), v_rot(T);
+        auto make_rht = [&](int rows, float mag) {
+            std::vector<__nv_bfloat16> buf(static_cast<std::size_t>(rows) * kD);
+            for (int r = 0; r < rows; ++r)
+                for (int d = 0; d < kD; ++d)
+                    buf[static_cast<std::size_t>(r) * kD + d] =
+                        __float2bfloat16_rn(rht_sign_is_neg(d) ? -mag : mag);
+            return buf;
+        };
+        auto q_h = make_rht(T * q_heads, 8192.0f);
+        auto k_h = make_rht(T * kv_heads, 8192.0f);
+        auto v_h = make_rht(T * kv_heads, 8192.0f);
+        std::vector<__nv_bfloat16> g_h(q_h.size(), __float2bfloat16_rn(0.0f));
+        std::vector<std::int32_t> pos_h{0, 1, 2, 3};
+        std::vector<std::int32_t> tr_h{0};
+        // Populate main INT4 KV cache directly using exact CPU oracle codes & FP16 scales (18720.0h).
+        const auto cv  = harness.cache_view();
+        const auto rec = harness.page_table_host[0];
+        for (int t = 0; t < T; ++t) {
+            k_rot[t].resize(kv_heads * kD);
+            v_rot[t].resize(kv_heads * kD);
+            for (int h = 0; h < kv_heads; ++h) {
+                float kf[kD], vf[kD];
+                for (int d = 0; d < kD; ++d) {
+                    kf[d] = __bfloat162float(k_h[(t * kv_heads + h) * kD + d]);
+                    vf[d] = __bfloat162float(v_h[(t * kv_heads + h) * kD + d]);
+                }
+                std::uint8_t kc[128], vc[128];
+                __half ks[8], vs[8];
+                cpu_quantize_i4_g32(kf, kc, ks, &k_rot[t][h * kD]);
+                cpu_quantize_i4_g32(vf, vc, vs, &v_rot[t][h * kD]);
+                const auto k_off = rec + t * cv.main.k_pages.row_stride_bytes() +
+                                   h * cv.main.k_pages.head_stride_bytes();
+                const auto ks_off = rec + t * cv.main.k_scale_pages.row_stride_bytes() +
+                                    h * cv.main.k_scale_pages.head_stride_bytes();
+                CUDA_CHECK(cudaMemcpy(static_cast<std::uint8_t*>(cv.main.k_pages.data()) + k_off,
+                                      kc, 128, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(static_cast<std::uint8_t*>(cv.main.v_pages.data()) + k_off,
+                                      vc, 128, cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(
+                    static_cast<std::uint8_t*>(cv.main.k_scale_pages.data()) + ks_off, ks, 16,
+                    cudaMemcpyHostToDevice));
+                CUDA_CHECK(cudaMemcpy(
+                    static_cast<std::uint8_t*>(cv.main.v_scale_pages.data()) + ks_off, vs, 16,
+                    cudaMemcpyHostToDevice));
+            }
+        }
+        auto scope  = ws.scope();
+        Tensor q_d  = ws.alloc(DType::BF16, {kD, q_heads, T, 1});
+        Tensor g_d  = ws.alloc(DType::BF16, {kD, q_heads, T, 1});
+        Tensor p_d  = ws.alloc(DType::I32, {T, 1});
+        Tensor vc_d = ws.alloc(DType::I32, {1});
+        Tensor r_d  = ws.alloc(DType::I32, {1});
+        Tensor bi_d = ws.alloc(DType::I32, {512, T, 1});
+        Tensor bc_d = ws.alloc(DType::I32, {T, 1});
+        Tensor o_d  = ws.alloc(DType::BF16, {kD, q_heads, T, 1});
+        std::vector<std::int32_t> bids_h(T * 512, 0), bcnt_h(T, 0);
+        for (int t = 0; t < T; ++t) {
+            bcnt_h[t] = (pos_h[t] + 1) / 4;
+            for (int b = 0; b < bcnt_h[t]; ++b) bids_h[t * 512 + b] = b;
+        }
+        CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_h.data(), q_h.size() * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(g_d.data, g_h.data(), g_h.size() * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(p_d.data, pos_h.data(), pos_h.size() * 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(vc_d.data, &T, 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(r_d.data, tr_h.data(), 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(bi_d.data, bids_h.data(), bids_h.size() * 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(bc_d.data, bcnt_h.data(), bcnt_h.size() * 4, cudaMemcpyHostToDevice, stream));
+        // Test Q = 8192, 8704 (-40 FMA residual), 8256 (+59 overflow), and 2^110 (raw logit > FLT_MAX before /16).
+        for (float q_mag : {8192.0f, 8704.0f, 8256.0f, std::ldexp(1.0f, 110)}) {
+            auto q_cur = make_rht(T * q_heads, q_mag);
+            CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_cur.data(), q_cur.size() * 2,
+                                       cudaMemcpyHostToDevice, stream));
+            qsa_sparse_gqa(q_d, g_d, cv.main, {p_d, vc_d, r_d}, {bi_d, bc_d}, ContextBucket::K2, ws,
+                           o_d, exec);
+            std::vector<__nv_bfloat16> o_h(q_cur.size());
+            CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost,
+                                       stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> ref;
+            cpu_qsa_sparse_attn(k_rot, v_rot, q_cur, g_h, T - 1, pos_h[T - 1],
+                                &bids_h[(T - 1) * 512], bcnt_h[T - 1], ref);
+            const std::size_t off = static_cast<std::size_t>(T - 1) * q_heads * kD;
+            check_close(("QSA large-RHT T=4 Q=" + std::to_string(q_mag)).c_str(),
+                        std::vector<__nv_bfloat16>(o_h.begin() + off,
+                                                   o_h.begin() + off + q_heads * kD),
+                        ref, 32.0, 0.01);
+        }
+    }
+
+    // 3b. Mixed-range INT4 tile (K = {2^-25, -8192, 0} * RHT_sign, Q = 2^24 * RHT_sign) on Dense W=1/4 & QSA T=1/4.
+    {
+        auto make_rht_row = [&](int rows, float mag) {
+            std::vector<__nv_bfloat16> buf(static_cast<std::size_t>(rows) * kD);
+            for (int r = 0; r < rows; ++r)
+                for (int d = 0; d < kD; ++d)
+                    buf[static_cast<std::size_t>(r) * kD + d] =
+                        __float2bfloat16_rn(rht_sign_is_neg(d) ? -mag : mag);
+            return buf;
+        };
+        const int q_heads = 16, kv_heads = 2;
+        const AttentionHeadGeometry geom{kD, q_heads, kv_heads};
+        Int4PagedCacheHarness cache(dev, kv_heads, 4, 1);
+        OwnedArena owned_ws(dev, 64ull << 20);
+        MemoryArena& ws = owned_ws.arena;
+        CpuOracleRow oracle(kv_heads, 64);
+
+        // Populate 3 keys: tok 0 = 2^-25*RHT_sign (V=+1), tok 1 = -8192*RHT_sign (V=-2), tok 2 = 0 (V=-1).
+        const float k_mags[3]{std::ldexp(1.0f, -25), -8192.0f, 0.0f};
+        const float v_mags[3]{1.0f, -2.0f, -1.0f};
+        std::vector<__nv_bfloat16> k3(3 * kv_heads * kD), v3(3 * kv_heads * kD);
+        for (int t = 0; t < 3; ++t) {
+            auto kt = make_rht_row(kv_heads, k_mags[t]);
+            auto vt = make_rht_row(kv_heads, v_mags[t]);
+            std::copy(kt.begin(), kt.end(), k3.begin() + t * kv_heads * kD);
+            std::copy(vt.begin(), vt.end(), v3.begin() + t * kv_heads * kD);
+            oracle.write_token(t, k3, v3, t);
+        }
+        auto q3 = make_rht_row(3 * q_heads, std::ldexp(1.0f, 24));
+        std::vector<std::int32_t> pos3{0, 1, 2};
+        std::int32_t row0 = 0;
+        {
+            auto scope = ws.scope();
+            Tensor q_d = ws.alloc(DType::BF16, {kD, q_heads, 3, 1});
+            Tensor k_d = ws.alloc(DType::BF16, {kD, kv_heads, 3, 1});
+            Tensor v_d = ws.alloc(DType::BF16, {kD, kv_heads, 3, 1});
+            Tensor p_d = ws.alloc(DType::I32, {3, 1});
+            Tensor r_d = ws.alloc(DType::I32, {1});
+            Tensor o_d = ws.alloc(DType::BF16, {kD, q_heads, 3, 1});
+            CUDA_CHECK(cudaMemcpyAsync(q_d.data, q3.data(), q3.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(k_d.data, k3.data(), k3.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(v_d.data, v3.data(), v3.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(p_d.data, pos3.data(), 12, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+            causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                     cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+            std::vector<__nv_bfloat16> o_h(q3.size());
+            CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> ref;
+            oracle.attention(q3, 2, 2, q_heads, scale, ref);
+            const std::size_t off = 2ull * q_heads * kD;
+            check_close("Dense mixed-range tile W=3 (staged)",
+                        std::vector<__nv_bfloat16>(o_h.begin() + off, o_h.begin() + off + q_heads * kD),
+                        ref, 0.05, 0.02);
+        }
+        // W=1 direct path against the same mixed-range tile (tok 3 = 0).
+        {
+            auto q1 = make_rht_row(q_heads, std::ldexp(1.0f, 24));
+            auto k1 = make_rht_row(kv_heads, 0.0f);
+            auto v1 = make_rht_row(kv_heads, -1.0f);
+            oracle.write_token(3, k1, v1, 0);
+            std::int32_t pos1 = 3;
+            auto scope        = ws.scope();
+            Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+            Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+            Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+            Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+            Tensor r_d        = ws.alloc(DType::I32, {1});
+            Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+            CUDA_CHECK(cudaMemcpyAsync(q_d.data, q1.data(), q1.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(k_d.data, k1.data(), k1.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(v_d.data, v1.data(), v1.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos1, 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+            causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                     cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+            std::vector<__nv_bfloat16> o_h(q1.size());
+            CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> ref;
+            oracle.attention(q1, 0, 3, q_heads, scale, ref);
+            check_close("Dense mixed-range tile W=1 (direct)", o_h, ref, 0.05, 0.02);
+        }
+        // 3c. Persistent INT4 write with V = 2^120 * RHT_sign: butterfly must prescale & saturate to +7 (code 15), never 0 (code 8).
+        {
+            auto qh_big = make_rht_row(q_heads, 1.0f);
+            auto kh_big = make_rht_row(kv_heads, 1.0f);
+            auto vh_big = make_rht_row(kv_heads, std::ldexp(1.0f, 120));
+            std::int32_t pos4 = 4;
+            auto scope        = ws.scope();
+            Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+            Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+            Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+            Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+            Tensor r_d        = ws.alloc(DType::I32, {1});
+            Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+            CUDA_CHECK(cudaMemcpyAsync(q_d.data, qh_big.data(), qh_big.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(k_d.data, kh_big.data(), kh_big.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(v_d.data, vh_big.data(), vh_big.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos4, 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+            causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                     cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<std::uint8_t> vcodes(128);
+            std::vector<__half> vscales(8);
+            const auto bv  = cache.batch_view();
+            const auto rec = cache.page_table_host[0];
+            CUDA_CHECK(cudaMemcpy(vcodes.data(),
+                                  static_cast<const std::uint8_t*>(bv.v_pages.data()) + rec +
+                                      4 * bv.v_pages.row_stride_bytes(),
+                                  128, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(vscales.data(),
+                                  static_cast<const std::uint8_t*>(bv.v_scale_pages.data()) + rec +
+                                      4 * bv.v_scale_pages.row_stride_bytes(),
+                                  16, cudaMemcpyDeviceToHost));
+            const int q0 = static_cast<int>(vcodes[0] & 0x0Fu) - 8;
+            if (q0 != 7 || __half2float(vscales[0]) != 65504.0f) {
+                throw std::runtime_error("Persistent INT4 write for V=2^120 failed to saturate to +7 (got q0=" +
+                                         std::to_string(q0) + ", sc=" +
+                                         std::to_string(__half2float(vscales[0])) + ")");
+            }
+            std::printf("  [Persistent INT4 write V=2^120 saturate] q0=%d sc=%.1f OK\n", q0,
+                        __half2float(vscales[0]));
+        }
+        // 3d. QSA mixed-range tile (K = {2^-25, -8192, 0, 0} * RHT_sign, Q = 2^24 * RHT_sign, T=4).
+        {
+            const int T = 4;
+            QsaInt4Harness qh_harness(dev, 4, 1);
+            const auto qcv  = qh_harness.cache_view();
+            const auto qrec = qh_harness.page_table_host[0];
+            std::vector<std::vector<double>> kr(T), vr(T);
+            const float km4[4]{std::ldexp(1.0f, -25), -8192.0f, 0.0f, 0.0f};
+            const float vm4[4]{1.0f, -2.0f, -1.0f, -1.0f};
+            for (int t = 0; t < T; ++t) {
+                kr[t].resize(kv_heads * kD);
+                vr[t].resize(kv_heads * kD);
+                auto kt = make_rht_row(kv_heads, km4[t]);
+                auto vt = make_rht_row(kv_heads, vm4[t]);
+                for (int h = 0; h < kv_heads; ++h) {
+                    float kf[kD], vf[kD];
+                    for (int d = 0; d < kD; ++d) {
+                        kf[d] = __bfloat162float(kt[h * kD + d]);
+                        vf[d] = __bfloat162float(vt[h * kD + d]);
+                    }
+                    std::uint8_t kc[128], vc[128];
+                    __half ks[8], vs[8];
+                    cpu_quantize_i4_g32(kf, kc, ks, &kr[t][h * kD]);
+                    cpu_quantize_i4_g32(vf, vc, vs, &vr[t][h * kD]);
+                    const auto k_off = qrec + t * qcv.main.k_pages.row_stride_bytes() +
+                                       h * qcv.main.k_pages.head_stride_bytes();
+                    const auto ks_off = qrec + t * qcv.main.k_scale_pages.row_stride_bytes() +
+                                        h * qcv.main.k_scale_pages.head_stride_bytes();
+                    CUDA_CHECK(cudaMemcpy(static_cast<std::uint8_t*>(qcv.main.k_pages.data()) + k_off,
+                                          kc, 128, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(static_cast<std::uint8_t*>(qcv.main.v_pages.data()) + k_off,
+                                          vc, 128, cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(
+                        static_cast<std::uint8_t*>(qcv.main.k_scale_pages.data()) + ks_off, ks, 16,
+                        cudaMemcpyHostToDevice));
+                    CUDA_CHECK(cudaMemcpy(
+                        static_cast<std::uint8_t*>(qcv.main.v_scale_pages.data()) + ks_off, vs, 16,
+                        cudaMemcpyHostToDevice));
+                }
+            }
+            auto q4 = make_rht_row(T * q_heads, std::ldexp(1.0f, 24));
+            std::vector<__nv_bfloat16> g4(q4.size(), __float2bfloat16_rn(0.0f));
+            std::vector<std::int32_t> p4{0, 1, 2, 3}, bids4(T * 512, 0), bcnt4{0, 0, 0, 1};
+            auto scope  = ws.scope();
+            Tensor q_d  = ws.alloc(DType::BF16, {kD, q_heads, T, 1});
+            Tensor g_d  = ws.alloc(DType::BF16, {kD, q_heads, T, 1});
+            Tensor p_d  = ws.alloc(DType::I32, {T, 1});
+            Tensor vc_d = ws.alloc(DType::I32, {1});
+            Tensor r_d  = ws.alloc(DType::I32, {1});
+            Tensor bi_d = ws.alloc(DType::I32, {512, T, 1});
+            Tensor bc_d = ws.alloc(DType::I32, {T, 1});
+            Tensor o_d  = ws.alloc(DType::BF16, {kD, q_heads, T, 1});
+            CUDA_CHECK(cudaMemcpyAsync(q_d.data, q4.data(), q4.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(g_d.data, g4.data(), g4.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(p_d.data, p4.data(), 16, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(vc_d.data, &T, 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(bi_d.data, bids4.data(), bids4.size() * 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(bc_d.data, bcnt4.data(), 16, cudaMemcpyHostToDevice, stream));
+            qsa_sparse_gqa(q_d, g_d, qcv.main, {p_d, vc_d, r_d}, {bi_d, bc_d}, ContextBucket::K2, ws,
+                           o_d, exec);
+            std::vector<__nv_bfloat16> o_h(q4.size());
+            CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> ref;
+            cpu_qsa_sparse_attn(kr, vr, q4, g4, T - 1, 3, &bids4[(T - 1) * 512], bcnt4[T - 1], ref);
+            const std::size_t off = static_cast<std::size_t>(T - 1) * q_heads * kD;
+            check_close("QSA mixed-range tile T=4",
+                        std::vector<__nv_bfloat16>(o_h.begin() + off, o_h.begin() + off + q_heads * kD),
+                        ref, 0.05, 0.02);
+        }
+        // 3e. Cross-tile equal-logit consistency (K=8192@pos0, 2^-25@pos1 [mixed tile 0], K=8192@pos32 [fast tile 1]).
+        {
+            Int4PagedCacheHarness eq_cache(dev, kv_heads, 4, 1);
+            CpuOracleRow eq_oracle(kv_heads, 64);
+            std::vector<__nv_bfloat16> k33(33 * kv_heads * kD, __float2bfloat16_rn(0.0f));
+            std::vector<__nv_bfloat16> v33(33 * kv_heads * kD, __float2bfloat16_rn(0.0f));
+            auto set_tok = [&](int tok, float km, float vm) {
+                auto kr = make_rht_row(kv_heads, km);
+                auto vr = make_rht_row(kv_heads, vm);
+                std::copy(kr.begin(), kr.end(), k33.begin() + tok * kv_heads * kD);
+                std::copy(vr.begin(), vr.end(), v33.begin() + tok * kv_heads * kD);
+            };
+            set_tok(0, 8192.0f, 1.0f);
+            set_tok(1, std::ldexp(1.0f, -25), 0.0f);
+            set_tok(32, 8192.0f, 0.0f);
+            std::vector<std::int32_t> p32(32);
+            for (int t = 0; t < 32; ++t) {
+                p32[t] = t;
+                eq_oracle.write_token(t, k33, v33, t);
+            }
+            eq_oracle.write_token(32, k33, v33, 32);
+            // Populate tokens 0..31 via W=32, then query at pos=32 via W=1 direct!
+            auto q32 = make_rht_row(32 * q_heads, 1.0f);
+            {
+                auto scope = ws.scope();
+                Tensor q_d = ws.alloc(DType::BF16, {kD, q_heads, 32, 1});
+                Tensor k_d = ws.alloc(DType::BF16, {kD, kv_heads, 32, 1});
+                Tensor v_d = ws.alloc(DType::BF16, {kD, kv_heads, 32, 1});
+                Tensor p_d = ws.alloc(DType::I32, {32, 1});
+                Tensor r_d = ws.alloc(DType::I32, {1});
+                Tensor o_d = ws.alloc(DType::BF16, {kD, q_heads, 32, 1});
+                CUDA_CHECK(cudaMemcpyAsync(q_d.data, q32.data(), q32.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(k_d.data, k33.data(), 32 * kv_heads * kD * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(v_d.data, v33.data(), 32 * kv_heads * kD * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(p_d.data, p32.data(), 32 * 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                         eq_cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+            }
+            auto q_last = make_rht_row(q_heads, 1.0f);
+            std::int32_t pos32 = 32;
+            {
+                auto scope = ws.scope();
+                Tensor q_d = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor k_d = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                Tensor v_d = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                Tensor p_d = ws.alloc(DType::I32, {1, 1});
+                Tensor r_d = ws.alloc(DType::I32, {1});
+                Tensor o_d = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_last.data(), q_last.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(k_d.data, k33.data() + 32 * kv_heads * kD, kv_heads * kD * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(v_d.data, v33.data() + 32 * kv_heads * kD, kv_heads * kD * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos32, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                         eq_cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+                std::vector<__nv_bfloat16> o_h(q_last.size());
+                CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<float> ref;
+                eq_oracle.attention(q_last, 0, 32, q_heads, scale, ref);
+                check_close("Dense cross-tile equal-logit W=1", o_h, ref, 0.05, 0.05);
+            }
+        }
+        // 3f. Dense H24 W=512 prefill full-vs-masked large-score softmax consistency (K=2048, Q=2176, V=1 for k<64).
+        {
+            const int h24_q = 24, h24_kv = 4, w512 = 512;
+            const AttentionHeadGeometry g24{kD, h24_q, h24_kv};
+            Int4PagedCacheHarness c24(dev, h24_kv, 16, 1);
+            OwnedArena ws24_own(dev, 128ull << 20);
+            MemoryArena& ws24 = ws24_own.arena;
+            auto q512 = make_rht_row(w512 * h24_q, 2176.0f);
+            auto k512 = make_rht_row(w512 * h24_kv, 2048.0f);
+            std::vector<__nv_bfloat16> v512(static_cast<std::size_t>(w512) * h24_kv * kD,
+                                            __float2bfloat16_rn(0.0f));
+            auto v_one = make_rht_row(h24_kv, 1.0f);
+            for (int t = 0; t < 64; ++t)
+                std::copy(v_one.begin(), v_one.end(), v512.begin() + static_cast<std::size_t>(t) * h24_kv * kD);
+            std::vector<std::int32_t> p512(w512);
+            CpuOracleRow o24(h24_kv, 512);
+            for (int t = 0; t < w512; ++t) {
+                p512[t] = t;
+                o24.write_token(t, k512, v512, t);
+            }
+            auto scope = ws24.scope();
+            Tensor q_d = ws24.alloc(DType::BF16, {kD, h24_q, w512, 1});
+            Tensor k_d = ws24.alloc(DType::BF16, {kD, h24_kv, w512, 1});
+            Tensor v_d = ws24.alloc(DType::BF16, {kD, h24_kv, w512, 1});
+            Tensor p_d = ws24.alloc(DType::I32, {w512, 1});
+            Tensor r_d = ws24.alloc(DType::I32, {1});
+            Tensor o_d = ws24.alloc(DType::BF16, {kD, h24_q, w512, 1});
+            CUDA_CHECK(cudaMemcpyAsync(q_d.data, q512.data(), q512.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(k_d.data, k512.data(), k512.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(v_d.data, v512.data(), v512.size() * 2, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(p_d.data, p512.data(), p512.size() * 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+            causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, g24, scale, c24.batch_view(),
+                                     ContextBucket::K2, ws24, o_d, exec);
+            std::vector<__nv_bfloat16> o_h(q512.size());
+            CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            std::vector<float> ref;
+            o24.attention(q512, 95, 95, h24_q, scale, ref);
+            const std::size_t off = 95ull * h24_q * kD;
+            check_close("H24 W=512 pos=95 large-score full-vs-masked",
+                        std::vector<__nv_bfloat16>(o_h.begin() + off, o_h.begin() + off + h24_q * kD),
+                        ref, 0.05, 0.02);
+        }
+    }
+
+    // 4. Empty masked INT4 page write (B=1, H=16/kv=2, W=128, valid_columns[0]=0): must not read positions.
+    {
+        const int q_heads = 16, kv_heads = 2, width = 128;
+        const AttentionHeadGeometry geom{kD, q_heads, kv_heads};
+        Int4PagedCacheHarness cache(dev, kv_heads, 4, 1);
+        OwnedArena owned_ws(dev, 64ull << 20);
+        MemoryArena& ws = owned_ws.arena;
+        auto scope      = ws.scope();
+        Tensor q_d      = ws.alloc(DType::BF16, {kD, q_heads, width, 1});
+        Tensor k_d      = ws.alloc(DType::BF16, {kD, kv_heads, width, 1});
+        Tensor v_d      = ws.alloc(DType::BF16, {kD, kv_heads, width, 1});
+        Tensor p_d      = ws.alloc(DType::I32, {width, 1});
+        Tensor vc_d     = ws.alloc(DType::I32, {1});
+        Tensor r_d      = ws.alloc(DType::I32, {1});
+        Tensor o_d      = ws.alloc(DType::BF16, {kD, q_heads, width, 1});
+        std::vector<std::int32_t> bad_pos(width, -999999);
+        std::int32_t zero = 0;
+        CUDA_CHECK(cudaMemsetAsync(q_d.data, 0, q_d.bytes(), stream));
+        CUDA_CHECK(cudaMemsetAsync(k_d.data, 0, k_d.bytes(), stream));
+        CUDA_CHECK(cudaMemsetAsync(v_d.data, 0, v_d.bytes(), stream));
+        CUDA_CHECK(cudaMemcpyAsync(p_d.data, bad_pos.data(), bad_pos.size() * 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(vc_d.data, &zero, 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(r_d.data, &zero, 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemsetAsync(o_d.data, 0x7f, o_d.bytes(), stream));
+        causal_softmax_attention(q_d, k_d, v_d, p_d, vc_d, r_d, geom, scale, cache.batch_view(),
+                                 ContextBucket::K2, ws, o_d, exec);
+        std::vector<__nv_bfloat16> o_h(o_d.numel());
+        CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_d.bytes(), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        for (std::size_t i = 0; i < o_h.size(); ++i) {
+            if (__bfloat162float(o_h[i]) != 0.0f) {
+                throw std::runtime_error("Empty masked W=128 write output not exact zero");
+            }
+        }
+        std::printf("  [empty-masked page write W=128] OK\n");
+    }
+
+    // 5. Misaligned 2-byte-offset BF16 output view on H24 W=512 prefill.
+    {
+        std::mt19937 rng(777);
+        const int q_heads = 24, kv_heads = 4, width = 512;
+        const AttentionHeadGeometry geom{kD, q_heads, kv_heads};
+        Int4PagedCacheHarness cache(dev, kv_heads, 16, 1);
+        OwnedArena owned_ws(dev, 128ull << 20);
+        MemoryArena& ws = owned_ws.arena;
+        auto q_h        = rand_bf16(rng, static_cast<std::size_t>(width) * q_heads * kD);
+        auto k_h        = rand_bf16(rng, static_cast<std::size_t>(width) * kv_heads * kD);
+        auto v_h        = rand_bf16(rng, static_cast<std::size_t>(width) * kv_heads * kD);
+        std::vector<std::int32_t> pos_h(width);
+        CpuOracleRow oracle(kv_heads, 1024);
+        for (int w = 0; w < width; ++w) {
+            pos_h[w] = w;
+            oracle.write_token(w, k_h, v_h, w);
+        }
+        auto scope                  = ws.scope();
+        Tensor q_d                  = ws.alloc(DType::BF16, {kD, q_heads, width, 1});
+        Tensor k_d                  = ws.alloc(DType::BF16, {kD, kv_heads, width, 1});
+        Tensor v_d                  = ws.alloc(DType::BF16, {kD, kv_heads, width, 1});
+        Tensor p_d                  = ws.alloc(DType::I32, {width, 1});
+        Tensor r_d                  = ws.alloc(DType::I32, {1});
+        const std::size_t out_bytes = q_h.size() * 2;
+        auto raw_out                = ws.alloc_bytes(out_bytes + 4, 16);
+        MemorySpan unaligned_span{static_cast<std::uint8_t*>(raw_out.data) + 2, out_bytes, dev};
+        Tensor o_d(unaligned_span, DType::BF16, {kD, q_heads, width, 1});
+        std::int32_t row0 = 0;
+        CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_h.data(), q_h.size() * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(k_d.data, k_h.data(), k_h.size() * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(v_d.data, v_h.data(), v_h.size() * 2, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(p_d.data, pos_h.data(), pos_h.size() * 4, cudaMemcpyHostToDevice, stream));
+        CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+        causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale, cache.batch_view(),
+                                 ContextBucket::K2, ws, o_d, exec);
+        std::vector<__nv_bfloat16> o_h(q_h.size());
+        CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, out_bytes, cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        std::vector<float> ref;
+        oracle.attention(q_h, width - 1, width - 1, q_heads, scale, ref);
+        const std::size_t off = static_cast<std::size_t>(width - 1) * q_heads * kD;
+        check_close("H24 W=512 2B-unaligned out",
+                    std::vector<__nv_bfloat16>(o_h.begin() + off, o_h.begin() + off + q_heads * kD),
+                    ref, 0.02, 0.005);
+    }
+
+    // 6. Round-4 P1-3 & P1-4: Mixed-range V cancellation (Dense W=1 pos=4 & multi-tile pos=95, plus QSA).
+    {
+        auto make_rht_vec = [&](int rows, float mag) {
+            std::vector<__nv_bfloat16> buf(static_cast<std::size_t>(rows) * kD);
+            for (int r = 0; r < rows; ++r)
+                for (int d = 0; d < kD; ++d)
+                    buf[static_cast<std::size_t>(r) * kD + d] =
+                        __float2bfloat16_rn(rht_sign_is_neg(d) ? -mag : mag);
+            return buf;
+        };
+
+        // 6a. Dense W=1 mixed-V cancellation (pos=4: V0=8192, V1=2^-25, V4=-8192; Q=K=0 -> out ~ 0)
+        //     and multi-tile-per-split pos=2560 in K8 (81 tiles > max splits -> exercises p_w reuse __syncwarp()).
+        for (int last_pos : {4, 2560}) {
+            const int q_heads = 24, kv_heads = 4;
+            const AttentionHeadGeometry geom{kD, q_heads, kv_heads};
+            const ContextBucket bkt = (last_pos > 1024) ? ContextBucket::K8 : ContextBucket::K2;
+            const int n_pages       = (last_pos / 64) + 2;
+            Int4PagedCacheHarness cache(dev, kv_heads, n_pages, 1);
+            OwnedArena owned_ws(dev, 96ull << 20);
+            MemoryArena& ws = owned_ws.arena;
+            const int n_tok = last_pos + 1;
+            std::vector<__nv_bfloat16> zq(static_cast<std::size_t>(q_heads) * kD, __float2bfloat16_rn(0.0f));
+            std::vector<__nv_bfloat16> zk(static_cast<std::size_t>(kv_heads) * kD, __float2bfloat16_rn(0.0f));
+            auto vp = make_rht_vec(kv_heads, 8192.0f);
+            auto vn = make_rht_vec(kv_heads, -8192.0f);
+            auto vs = make_rht_vec(kv_heads, std::ldexp(1.0f, -25));
+            std::vector<__nv_bfloat16> k_all(static_cast<std::size_t>(n_tok) * kv_heads * kD,
+                                             __float2bfloat16_rn(0.0f));
+            std::vector<__nv_bfloat16> v_all(static_cast<std::size_t>(n_tok) * kv_heads * kD,
+                                             __float2bfloat16_rn(0.0f));
+            auto set_v = [&](int p, const std::vector<__nv_bfloat16>& src) {
+                std::copy(src.begin(), src.end(),
+                          v_all.begin() + static_cast<std::size_t>(p) * kv_heads * kD);
+            };
+            if (last_pos == 4) {
+                set_v(0, vp);
+                set_v(1, vs);
+                set_v(4, vn);
+            } else {
+                for (int t0 = 0; t0 + 31 < n_tok; t0 += 32) {
+                    set_v(t0 + 0, vp);
+                    set_v(t0 + 1, vs);
+                    set_v(t0 + 4, vn);
+                    set_v(t0 + 28, vp);
+                    set_v(t0 + 29, vs);
+                    set_v(t0 + 30, vn);
+                }
+            }
+            // Write prefix [0..last_pos-1] via prefill chunks of <=512, then W=1 direct decode at last_pos.
+            for (int base = 0; base < last_pos; base += 512) {
+                const int pre = std::min(512, last_pos - base);
+                std::vector<__nv_bfloat16> q_pre(static_cast<std::size_t>(pre) * q_heads * kD,
+                                                 __float2bfloat16_rn(0.0f));
+                std::vector<std::int32_t> p_pre(pre);
+                std::iota(p_pre.begin(), p_pre.end(), base);
+                auto scope = ws.scope();
+                Tensor q_d = ws.alloc(DType::BF16, {kD, q_heads, pre, 1});
+                Tensor k_d = ws.alloc(DType::BF16, {kD, kv_heads, pre, 1});
+                Tensor v_d = ws.alloc(DType::BF16, {kD, kv_heads, pre, 1});
+                Tensor p_d = ws.alloc(DType::I32, {pre, 1});
+                Tensor r_d = ws.alloc(DType::I32, {1});
+                Tensor o_d = ws.alloc(DType::BF16, {kD, q_heads, pre, 1});
+                std::int32_t row0 = 0;
+                CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_pre.data(), q_pre.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(k_d.data,
+                                           k_all.data() + static_cast<std::size_t>(base) * kv_heads * kD,
+                                           static_cast<std::size_t>(pre) * kv_heads * kD * 2,
+                                           cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(v_d.data,
+                                           v_all.data() + static_cast<std::size_t>(base) * kv_heads * kD,
+                                           static_cast<std::size_t>(pre) * kv_heads * kD * 2,
+                                           cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(p_d.data, p_pre.data(), p_pre.size() * 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                         cache.batch_view(), bkt, ws, o_d, exec);
+            }
+            {
+                auto scope        = ws.scope();
+                Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+                Tensor r_d        = ws.alloc(DType::I32, {1});
+                Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                std::int32_t row0 = 0;
+                std::int32_t lp   = last_pos;
+                CUDA_CHECK(cudaMemcpyAsync(q_d.data, zq.data(), zq.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(k_d.data, zk.data(), zk.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(v_d.data,
+                                           v_all.data() + static_cast<std::size_t>(last_pos) * kv_heads * kD,
+                                           static_cast<std::size_t>(kv_heads) * kD * 2,
+                                           cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(p_d.data, &lp, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                         cache.batch_view(), bkt, ws, o_d, exec);
+                std::vector<__nv_bfloat16> o_h(q_heads * kD);
+                CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                float max_a = 0.0f;
+                for (auto v : o_h) {
+                    const float fv = __bfloat162float(v);
+                    if (!std::isfinite(fv)) {
+                        throw std::runtime_error("Dense W=1 mixed-V cancellation produced non-finite output");
+                    }
+                    max_a = std::max(max_a, std::fabs(fv));
+                }
+                std::printf("  [Dense W=1 mixed-V cancel pos=%d] max_abs=%.6f\n", last_pos, max_a);
+                if (max_a > 0.01f) {
+                    throw std::runtime_error("Dense W=1 mixed-V cancellation failed: max_abs=" +
+                                             std::to_string(max_a));
+                }
+            }
+        }
+
+        // 6b. QSA cross-tile mixed-V cancellation (V0=8192, V1=2^-25, V32=-8192; Q=K=0 -> out ~ 0).
+        {
+            const int q_heads = 16, kv_heads = 2, n_keys = 36;
+            QsaInt4Harness harness(dev, 4, 1);
+            OwnedArena owned_ws(dev, 64ull << 20);
+            MemoryArena& ws = owned_ws.arena;
+            auto vp         = make_rht_vec(kv_heads, 8192.0f);
+            auto vn         = make_rht_vec(kv_heads, -8192.0f);
+            auto vs         = make_rht_vec(kv_heads, std::ldexp(1.0f, -25));
+            const auto qcv  = harness.cache_view();
+            const auto rec  = harness.page_table_host[0];
+            std::vector<float> zero_d(kD, 0.0f);
+            std::vector<double> dummy_rot(kD);
+            for (int pos = 0; pos < n_keys; ++pos) {
+                for (int h = 0; h < kv_heads; ++h) {
+                    float vf[kD]{};
+                    if (pos == 0 || pos == 1 || pos == 32) {
+                        const auto& src = (pos == 0) ? vp : (pos == 1 ? vs : vn);
+                        for (int d = 0; d < kD; ++d) vf[d] = __bfloat162float(src[h * kD + d]);
+                    }
+                    std::uint8_t kc[128], vc[128];
+                    __half ks[8], vsc[8];
+                    cpu_quantize_i4_g32(zero_d.data(), kc, ks, dummy_rot.data());
+                    cpu_quantize_i4_g32(vf, vc, vsc, dummy_rot.data());
+                    const auto k_off = rec + pos * qcv.main.k_pages.row_stride_bytes() +
+                                       h * qcv.main.k_pages.head_stride_bytes();
+                    const auto ks_off = rec + pos * qcv.main.k_scale_pages.row_stride_bytes() +
+                                        h * qcv.main.k_scale_pages.head_stride_bytes();
+                    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(qcv.main.k_pages.data()) + k_off,
+                                               kc, 128, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(qcv.main.v_pages.data()) + k_off,
+                                               vc, 128, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<std::uint8_t*>(qcv.main.k_scale_pages.data()) + ks_off, ks, 16,
+                        cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(
+                        static_cast<std::uint8_t*>(qcv.main.v_scale_pages.data()) + ks_off, vsc, 16,
+                        cudaMemcpyHostToDevice, stream));
+                }
+            }
+            std::vector<std::int32_t> bids(512, 0);
+            for (int b = 0; b < 9; ++b) bids[b] = b;
+            std::int32_t pos_q = n_keys - 1, vc_one = 1, row0 = 0, bcnt = 9;
+            auto scope  = ws.scope();
+            Tensor q_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+            Tensor g_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+            Tensor p_d  = ws.alloc(DType::I32, {1, 1});
+            Tensor vc_d = ws.alloc(DType::I32, {1});
+            Tensor r_d  = ws.alloc(DType::I32, {1});
+            Tensor bi_d = ws.alloc(DType::I32, {512, 1, 1});
+            Tensor bc_d = ws.alloc(DType::I32, {1, 1});
+            Tensor o_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+            CUDA_CHECK(cudaMemsetAsync(q_d.data, 0, q_d.bytes(), stream));
+            CUDA_CHECK(cudaMemsetAsync(g_d.data, 0, g_d.bytes(), stream));
+            CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos_q, 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(vc_d.data, &vc_one, 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(bi_d.data, bids.data(), bids.size() * 4, cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(bc_d.data, &bcnt, 4, cudaMemcpyHostToDevice, stream));
+            qsa_sparse_gqa(q_d, g_d, qcv.main, {p_d, vc_d, r_d}, {bi_d, bc_d}, ContextBucket::K2, ws,
+                           o_d, exec);
+            std::vector<__nv_bfloat16> o_h(q_heads * kD);
+            CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            float max_a = 0.0f;
+            for (auto v : o_h) {
+                const float fv = __bfloat162float(v);
+                if (!std::isfinite(fv)) {
+                    throw std::runtime_error("QSA mixed-V cancellation produced non-finite output");
+                }
+                max_a = std::max(max_a, std::fabs(fv));
+            }
+            std::printf("  [QSA cross-tile mixed-V cancel] max_abs=%.6f\n", max_a);
+            if (max_a > 0.01f) {
+                throw std::runtime_error("QSA mixed-V cancellation failed: max_abs=" +
+                                         std::to_string(max_a));
+            }
+        }
+
+        // 7. Round-4 P1-5 & Round-5 P1-3: Finite natural logits near FLT_MAX (1.5*2^110 and 2^111 -> 3.40199e38)
+        //    across multi-split Dense W=1 (512 keys) and multi-split QSA (2048 keys).
+        for (float q_big : {1.5f * std::ldexp(1.0f, 110), std::ldexp(1.0f, 111)}) {
+            // 7a. Dense W=1 multi-split (512 keys -> multiple KV splits in K2 bucket).
+            {
+                const int q_heads = 24, kv_heads = 4, n_keys = 512;
+                const AttentionHeadGeometry geom{kD, q_heads, kv_heads};
+                Int4PagedCacheHarness cache(dev, kv_heads, 16, 1);
+                OwnedArena owned_ws(dev, 64ull << 20);
+                MemoryArena& ws = owned_ws.arena;
+                auto k_one      = make_rht_vec(kv_heads, 8192.0f);
+                auto v_one      = make_rht_vec(kv_heads, 1.0f);
+                auto q_one      = make_rht_vec(q_heads, q_big);
+                // Populate 511 prefix keys via prefill, then W=1 direct multi-split at pos=511.
+                std::vector<__nv_bfloat16> k_pre(static_cast<std::size_t>(n_keys - 1) * kv_heads * kD);
+                std::vector<__nv_bfloat16> v_pre(static_cast<std::size_t>(n_keys - 1) * kv_heads * kD);
+                std::vector<__nv_bfloat16> q_pre(static_cast<std::size_t>(n_keys - 1) * q_heads * kD,
+                                                 __float2bfloat16_rn(0.0f));
+                for (int t = 0; t < n_keys - 1; ++t) {
+                    std::copy(k_one.begin(), k_one.end(),
+                              k_pre.begin() + static_cast<std::size_t>(t) * kv_heads * kD);
+                    std::copy(v_one.begin(), v_one.end(),
+                              v_pre.begin() + static_cast<std::size_t>(t) * kv_heads * kD);
+                }
+                {
+                    std::vector<std::int32_t> p_pre(n_keys - 1);
+                    std::iota(p_pre.begin(), p_pre.end(), 0);
+                    auto scope = ws.scope();
+                    Tensor q_d = ws.alloc(DType::BF16, {kD, q_heads, n_keys - 1, 1});
+                    Tensor k_d = ws.alloc(DType::BF16, {kD, kv_heads, n_keys - 1, 1});
+                    Tensor v_d = ws.alloc(DType::BF16, {kD, kv_heads, n_keys - 1, 1});
+                    Tensor p_d = ws.alloc(DType::I32, {n_keys - 1, 1});
+                    Tensor r_d = ws.alloc(DType::I32, {1});
+                    Tensor o_d = ws.alloc(DType::BF16, {kD, q_heads, n_keys - 1, 1});
+                    std::int32_t row0 = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_pre.data(), q_pre.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(k_d.data, k_pre.data(), k_pre.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(v_d.data, v_pre.data(), v_pre.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(p_d.data, p_pre.data(), p_pre.size() * 4, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                    causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                             cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+                }
+                {
+                    auto scope        = ws.scope();
+                    Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+                    Tensor r_d        = ws.alloc(DType::I32, {1});
+                    Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    std::int32_t lp   = n_keys - 1, row0 = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_one.data(), q_one.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(k_d.data, k_one.data(), k_one.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(v_d.data, v_one.data(), v_one.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(p_d.data, &lp, 4, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                    causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                             cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+                    std::vector<__nv_bfloat16> o_h(q_heads * kD);
+                    CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    std::vector<float> ref(q_heads * kD);
+                    for (int h = 0; h < q_heads; ++h)
+                        for (int d = 0; d < kD; ++d) ref[h * kD + d] = rht_sign_is_neg(d) ? -1.0f : 1.0f;
+                    check_close("Dense W=1 multi-split Q=1.5*2^110", o_h, ref, 0.05, 0.01);
+                }
+            }
+            // 7b. QSA multi-split (2048 keys across 32 pages -> multiple splits in K4 bucket, gate=0 -> sigmoid=0.5).
+            {
+                const int q_heads = 16, kv_heads = 2, n_keys = 2048;
+                QsaInt4Harness harness(dev, 40, 1);
+                OwnedArena owned_ws(dev, 64ull << 20);
+                MemoryArena& ws = owned_ws.arena;
+                auto q_one      = make_rht_vec(q_heads, q_big);
+                float kf[kD], vf[kD];
+                for (int d = 0; d < kD; ++d) {
+                    const float sgn = rht_sign_is_neg(d) ? -1.0f : 1.0f;
+                    kf[d]           = 8192.0f * sgn;
+                    vf[d]           = 1.0f * sgn;
+                }
+                std::uint8_t kc[128], vc[128];
+                __half ks[8], vsc[8];
+                std::vector<double> dummy_rot(kD);
+                cpu_quantize_i4_g32(kf, kc, ks, dummy_rot.data());
+                cpu_quantize_i4_g32(vf, vc, vsc, dummy_rot.data());
+                const auto qcv = harness.cache_view();
+                for (int pos = 0; pos < n_keys; ++pos) {
+                    const auto rec = harness.page_table_host[pos >> 6];
+                    const int off  = pos & 63;
+                    for (int h = 0; h < kv_heads; ++h) {
+                        const auto k_off = rec + off * qcv.main.k_pages.row_stride_bytes() +
+                                           h * qcv.main.k_pages.head_stride_bytes();
+                        const auto ks_off = rec + off * qcv.main.k_scale_pages.row_stride_bytes() +
+                                            h * qcv.main.k_scale_pages.head_stride_bytes();
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.k_pages.data()) + k_off, kc, 128,
+                            cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.v_pages.data()) + k_off, vc, 128,
+                            cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.k_scale_pages.data()) + ks_off, ks,
+                            16, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.v_scale_pages.data()) + ks_off, vsc,
+                            16, cudaMemcpyHostToDevice, stream));
+                    }
+                }
+                std::vector<std::int32_t> bids(512);
+                std::iota(bids.begin(), bids.end(), 0);
+                std::int32_t pos_q = n_keys - 1, vc_one = 1, row0 = 0, bcnt = 512;
+                auto scope  = ws.scope();
+                Tensor q_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor g_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor p_d  = ws.alloc(DType::I32, {1, 1});
+                Tensor vc_d = ws.alloc(DType::I32, {1});
+                Tensor r_d  = ws.alloc(DType::I32, {1});
+                Tensor bi_d = ws.alloc(DType::I32, {512, 1, 1});
+                Tensor bc_d = ws.alloc(DType::I32, {1, 1});
+                Tensor o_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                CUDA_CHECK(cudaMemcpyAsync(q_d.data, q_one.data(), q_one.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemsetAsync(g_d.data, 0, g_d.bytes(), stream));
+                CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos_q, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(vc_d.data, &vc_one, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(bi_d.data, bids.data(), bids.size() * 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(bc_d.data, &bcnt, 4, cudaMemcpyHostToDevice, stream));
+                qsa_sparse_gqa(q_d, g_d, qcv.main, {p_d, vc_d, r_d}, {bi_d, bc_d},
+                               ContextBucket::K8, ws, o_d, exec);
+                std::vector<__nv_bfloat16> o_h(q_heads * kD);
+                CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<float> ref(q_heads * kD);
+                for (int h = 0; h < q_heads; ++h)
+                    for (int d = 0; d < kD; ++d) ref[h * kD + d] = rht_sign_is_neg(d) ? -0.5f : 0.5f;
+                check_close("QSA multi-split Q=1.5*2^110", o_h, ref, 0.05, 0.01);
+            }
+        }
+
+        // 8. Round-6 P1-3: Small-Q preservation (W=1, pos=1, Q=2^-24*RHT_sign, K={8192,-8192}*RHT_sign,
+        //    V={128,-128}*RHT_sign -> expected ~0.99949 * RHT_sign, must not underflow Q to FP16 zero).
+        {
+            const int q_heads = 24, kv_heads = 4;
+            const AttentionHeadGeometry geom{kD, q_heads, kv_heads};
+            Int4PagedCacheHarness cache(dev, kv_heads, 4, 1);
+            OwnedArena owned_ws(dev, 64ull << 20);
+            MemoryArena& ws = owned_ws.arena;
+            auto k0         = make_rht_vec(kv_heads, 8192.0f);
+            auto k1         = make_rht_vec(kv_heads, -8192.0f);
+            auto v0         = make_rht_vec(kv_heads, 128.0f);
+            auto v1         = make_rht_vec(kv_heads, -128.0f);
+            auto q0         = make_rht_vec(q_heads, std::ldexp(1.0f, -24));
+            std::vector<__nv_bfloat16> zq(q0.size(), __float2bfloat16_rn(0.0f));
+            CpuOracleRow oracle(kv_heads, 16);
+            oracle.write_token(0, k0, v0, 0);
+            oracle.write_token(1, k1, v1, 0);
+            {
+                auto scope        = ws.scope();
+                Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+                Tensor r_d        = ws.alloc(DType::I32, {1});
+                Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                std::int32_t pos0 = 0, row0 = 0;
+                CUDA_CHECK(cudaMemcpyAsync(q_d.data, zq.data(), zq.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(k_d.data, k0.data(), k0.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(v_d.data, v0.data(), v0.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos0, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                         cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+            }
+            {
+                auto scope        = ws.scope();
+                Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+                Tensor r_d        = ws.alloc(DType::I32, {1});
+                Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                std::int32_t pos1 = 1, row0 = 0;
+                CUDA_CHECK(cudaMemcpyAsync(q_d.data, q0.data(), q0.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(k_d.data, k1.data(), k1.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(v_d.data, v1.data(), v1.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos1, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                         cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+                std::vector<__nv_bfloat16> o_h(q_heads * kD);
+                CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<float> ref;
+                oracle.attention(q0, 0, 1, q_heads, scale, ref);
+                check_close("Dense W=1 small-Q 2^-24", o_h, ref, 0.05, 0.02);
+            }
+        }
+
+        // 9. Round-7 P1-2: Small-Q upscaling in BOTH Dense and QSA (Q = 2^-21 * e_0, K = {+2^22,-2^22}*e_0,
+        //    V = {+16,-16}*RHT_sign, gate=0 -> Dense ~1.98868*RHT_sign, QSA ~0.99434*RHT_sign).
+        {
+            auto make_e0 = [&](int rows, float mag) {
+                std::vector<__nv_bfloat16> buf(static_cast<std::size_t>(rows) * kD,
+                                               __float2bfloat16_rn(0.0f));
+                for (int r = 0; r < rows; ++r)
+                    buf[static_cast<std::size_t>(r) * kD + 0] = __float2bfloat16_rn(mag);
+                return buf;
+            };
+            // 9a. Dense W=1
+            {
+                const int q_heads = 24, kv_heads = 4;
+                const AttentionHeadGeometry geom{kD, q_heads, kv_heads};
+                Int4PagedCacheHarness cache(dev, kv_heads, 4, 1);
+                OwnedArena owned_ws(dev, 64ull << 20);
+                MemoryArena& ws = owned_ws.arena;
+                auto k0         = make_e0(kv_heads, std::ldexp(1.0f, 22));
+                auto k1         = make_e0(kv_heads, -std::ldexp(1.0f, 22));
+                auto v0         = make_rht_vec(kv_heads, 16.0f);
+                auto v1         = make_rht_vec(kv_heads, -16.0f);
+                auto q1         = make_e0(q_heads, std::ldexp(1.0f, -21));
+                std::vector<__nv_bfloat16> zq(q1.size(), __float2bfloat16_rn(0.0f));
+                CpuOracleRow oracle(kv_heads, 16);
+                oracle.write_token(0, k0, v0, 0);
+                oracle.write_token(1, k1, v1, 0);
+                {
+                    auto scope        = ws.scope();
+                    Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+                    Tensor r_d        = ws.alloc(DType::I32, {1});
+                    Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    std::int32_t pos0 = 0, row0 = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(q_d.data, zq.data(), zq.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(k_d.data, k0.data(), k0.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(v_d.data, v0.data(), v0.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos0, 4, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                    causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                             cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+                }
+                {
+                    auto scope        = ws.scope();
+                    Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+                    Tensor r_d        = ws.alloc(DType::I32, {1});
+                    Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    std::int32_t pos1 = 1, row0 = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(q_d.data, q1.data(), q1.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(k_d.data, k1.data(), k1.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(v_d.data, v1.data(), v1.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos1, 4, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                    causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                             cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+                    std::vector<__nv_bfloat16> o_h(q_heads * kD);
+                    CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    std::vector<float> ref;
+                    oracle.attention(q1, 0, 1, q_heads, scale, ref);
+                    check_close("Dense W=1 small-Q 2^-21*e0", o_h, ref, 0.05, 0.02);
+                }
+            }
+            // 9b. QSA W=1
+            {
+                const int q_heads = 16, kv_heads = 2;
+                QsaInt4Harness harness(dev, 4, 1);
+                OwnedArena owned_ws(dev, 64ull << 20);
+                MemoryArena& ws = owned_ws.arena;
+                auto k0         = make_e0(kv_heads, std::ldexp(1.0f, 22));
+                auto k1         = make_e0(kv_heads, -std::ldexp(1.0f, 22));
+                auto v0         = make_rht_vec(kv_heads, 16.0f);
+                auto v1         = make_rht_vec(kv_heads, -16.0f);
+                auto q1         = make_e0(q_heads, std::ldexp(1.0f, -21));
+                std::vector<__nv_bfloat16> g1(q1.size(), __float2bfloat16_rn(0.0f));
+                const auto qcv = harness.cache_view();
+                const auto rec = harness.page_table_host[0];
+                std::vector<std::vector<double>> kr(2), vr(2);
+                for (int pos = 0; pos < 2; ++pos) {
+                    kr[pos].resize(kv_heads * kD);
+                    vr[pos].resize(kv_heads * kD);
+                    const auto& ks_src = (pos == 0) ? k0 : k1;
+                    const auto& vs_src = (pos == 0) ? v0 : v1;
+                    for (int h = 0; h < kv_heads; ++h) {
+                        float kf[kD], vf[kD];
+                        for (int d = 0; d < kD; ++d) {
+                            kf[d] = __bfloat162float(ks_src[h * kD + d]);
+                            vf[d] = __bfloat162float(vs_src[h * kD + d]);
+                        }
+                        std::uint8_t kc[128], vc[128];
+                        __half ks[8], vsc[8];
+                        cpu_quantize_i4_g32(kf, kc, ks, &kr[pos][h * kD]);
+                        cpu_quantize_i4_g32(vf, vc, vsc, &vr[pos][h * kD]);
+                        const auto k_off = rec + pos * qcv.main.k_pages.row_stride_bytes() +
+                                           h * qcv.main.k_pages.head_stride_bytes();
+                        const auto ks_off = rec + pos * qcv.main.k_scale_pages.row_stride_bytes() +
+                                            h * qcv.main.k_scale_pages.head_stride_bytes();
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.k_pages.data()) + k_off, kc, 128,
+                            cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.v_pages.data()) + k_off, vc, 128,
+                            cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.k_scale_pages.data()) + ks_off, ks,
+                            16, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.v_scale_pages.data()) + ks_off, vsc,
+                            16, cudaMemcpyHostToDevice, stream));
+                    }
+                }
+                std::vector<std::int32_t> bids(512, 0);
+                std::int32_t pos1 = 1, vc_one = 1, row0 = 0, bcnt = 0;
+                auto scope  = ws.scope();
+                Tensor q_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor g_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor p_d  = ws.alloc(DType::I32, {1, 1});
+                Tensor vc_d = ws.alloc(DType::I32, {1});
+                Tensor r_d  = ws.alloc(DType::I32, {1});
+                Tensor bi_d = ws.alloc(DType::I32, {512, 1, 1});
+                Tensor bc_d = ws.alloc(DType::I32, {1, 1});
+                Tensor o_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                CUDA_CHECK(cudaMemcpyAsync(q_d.data, q1.data(), q1.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemsetAsync(g_d.data, 0, g_d.bytes(), stream));
+                CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos1, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(vc_d.data, &vc_one, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(bi_d.data, bids.data(), bids.size() * 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(bc_d.data, &bcnt, 4, cudaMemcpyHostToDevice, stream));
+                qsa_sparse_gqa(q_d, g_d, qcv.main, {p_d, vc_d, r_d}, {bi_d, bc_d},
+                               ContextBucket::K2, ws, o_d, exec);
+                std::vector<__nv_bfloat16> o_h(q_heads * kD);
+                CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<float> ref;
+                cpu_qsa_sparse_attn(kr, vr, q1, g1, 0, 1, bids.data(), 0, ref);
+                check_close("QSA W=1 small-Q 2^-21*e0", o_h, ref, 0.05, 0.02);
+            }
+        }
+
+        // 10. Round-8 P1-2: Mixed-magnitude INT4 queries (Q = s*[4,4,2^-23,-2^-23,0..], K = +-s*[0,0,2^21,-2^21,0..],
+        //     V = +-16*s, gate=0 -> Dense ~0.49959*s, QSA ~0.24980*s).
+        {
+            auto make_rht_4 = [&](int rows, float c0, float c1, float c2, float c3) {
+                std::vector<__nv_bfloat16> buf(static_cast<std::size_t>(rows) * kD,
+                                               __float2bfloat16_rn(0.0f));
+                const float cs[4]{c0, c1, c2, c3};
+                for (int r = 0; r < rows; ++r)
+                    for (int d = 0; d < 4; ++d)
+                        buf[static_cast<std::size_t>(r) * kD + d] =
+                            __float2bfloat16_rn(rht_sign_is_neg(d) ? -cs[d] : cs[d]);
+                return buf;
+            };
+            // 10a. Dense W=1
+            {
+                const int q_heads = 24, kv_heads = 4;
+                const AttentionHeadGeometry geom{kD, q_heads, kv_heads};
+                Int4PagedCacheHarness cache(dev, kv_heads, 4, 1);
+                OwnedArena owned_ws(dev, 64ull << 20);
+                MemoryArena& ws = owned_ws.arena;
+                auto k0         = make_rht_4(kv_heads, 0.0f, 0.0f, std::ldexp(1.0f, 21), -std::ldexp(1.0f, 21));
+                auto k1         = make_rht_4(kv_heads, 0.0f, 0.0f, -std::ldexp(1.0f, 21), std::ldexp(1.0f, 21));
+                auto v0         = make_rht_vec(kv_heads, 16.0f);
+                auto v1         = make_rht_vec(kv_heads, -16.0f);
+                auto q1         = make_rht_4(q_heads, 4.0f, 4.0f, std::ldexp(1.0f, -23), -std::ldexp(1.0f, -23));
+                std::vector<__nv_bfloat16> zq(q1.size(), __float2bfloat16_rn(0.0f));
+                CpuOracleRow oracle(kv_heads, 16);
+                oracle.write_token(0, k0, v0, 0);
+                oracle.write_token(1, k1, v1, 0);
+                {
+                    auto scope        = ws.scope();
+                    Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+                    Tensor r_d        = ws.alloc(DType::I32, {1});
+                    Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    std::int32_t pos0 = 0, row0 = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(q_d.data, zq.data(), zq.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(k_d.data, k0.data(), k0.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(v_d.data, v0.data(), v0.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos0, 4, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                    causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                             cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+                }
+                {
+                    auto scope        = ws.scope();
+                    Tensor q_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    Tensor k_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor v_d        = ws.alloc(DType::BF16, {kD, kv_heads, 1, 1});
+                    Tensor p_d        = ws.alloc(DType::I32, {1, 1});
+                    Tensor r_d        = ws.alloc(DType::I32, {1});
+                    Tensor o_d        = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                    std::int32_t pos1 = 1, row0 = 0;
+                    CUDA_CHECK(cudaMemcpyAsync(q_d.data, q1.data(), q1.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(k_d.data, k1.data(), k1.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(v_d.data, v1.data(), v1.size() * 2, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos1, 4, cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                    causal_softmax_attention(q_d, k_d, v_d, p_d, Tensor{}, r_d, geom, scale,
+                                             cache.batch_view(), ContextBucket::K2, ws, o_d, exec);
+                    std::vector<__nv_bfloat16> o_h(q_heads * kD);
+                    CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+                    CUDA_CHECK(cudaStreamSynchronize(stream));
+                    std::vector<float> ref;
+                    oracle.attention(q1, 0, 1, q_heads, scale, ref);
+                    check_close("Dense W=1 mixed-mag Q", o_h, ref, 0.02, 0.02);
+                }
+            }
+            // 10b. QSA W=1
+            {
+                const int q_heads = 16, kv_heads = 2;
+                QsaInt4Harness harness(dev, 4, 1);
+                OwnedArena owned_ws(dev, 64ull << 20);
+                MemoryArena& ws = owned_ws.arena;
+                auto k0         = make_rht_4(kv_heads, 0.0f, 0.0f, std::ldexp(1.0f, 21), -std::ldexp(1.0f, 21));
+                auto k1         = make_rht_4(kv_heads, 0.0f, 0.0f, -std::ldexp(1.0f, 21), std::ldexp(1.0f, 21));
+                auto v0         = make_rht_vec(kv_heads, 16.0f);
+                auto v1         = make_rht_vec(kv_heads, -16.0f);
+                auto q1         = make_rht_4(q_heads, 4.0f, 4.0f, std::ldexp(1.0f, -23), -std::ldexp(1.0f, -23));
+                std::vector<__nv_bfloat16> g1(q1.size(), __float2bfloat16_rn(0.0f));
+                const auto qcv = harness.cache_view();
+                const auto rec = harness.page_table_host[0];
+                std::vector<std::vector<double>> kr(2), vr(2);
+                for (int pos = 0; pos < 2; ++pos) {
+                    kr[pos].resize(kv_heads * kD);
+                    vr[pos].resize(kv_heads * kD);
+                    const auto& ks_src = (pos == 0) ? k0 : k1;
+                    const auto& vs_src = (pos == 0) ? v0 : v1;
+                    for (int h = 0; h < kv_heads; ++h) {
+                        float kf[kD], vf[kD];
+                        for (int d = 0; d < kD; ++d) {
+                            kf[d] = __bfloat162float(ks_src[h * kD + d]);
+                            vf[d] = __bfloat162float(vs_src[h * kD + d]);
+                        }
+                        std::uint8_t kc[128], vc[128];
+                        __half ks[8], vsc[8];
+                        cpu_quantize_i4_g32(kf, kc, ks, &kr[pos][h * kD]);
+                        cpu_quantize_i4_g32(vf, vc, vsc, &vr[pos][h * kD]);
+                        const auto k_off = rec + pos * qcv.main.k_pages.row_stride_bytes() +
+                                           h * qcv.main.k_pages.head_stride_bytes();
+                        const auto ks_off = rec + pos * qcv.main.k_scale_pages.row_stride_bytes() +
+                                            h * qcv.main.k_scale_pages.head_stride_bytes();
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.k_pages.data()) + k_off, kc, 128,
+                            cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.v_pages.data()) + k_off, vc, 128,
+                            cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.k_scale_pages.data()) + ks_off, ks,
+                            16, cudaMemcpyHostToDevice, stream));
+                        CUDA_CHECK(cudaMemcpyAsync(
+                            static_cast<std::uint8_t*>(qcv.main.v_scale_pages.data()) + ks_off, vsc,
+                            16, cudaMemcpyHostToDevice, stream));
+                    }
+                }
+                std::vector<std::int32_t> bids(512, 0);
+                std::int32_t pos1 = 1, vc_one = 1, row0 = 0, bcnt = 0;
+                auto scope  = ws.scope();
+                Tensor q_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor g_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                Tensor p_d  = ws.alloc(DType::I32, {1, 1});
+                Tensor vc_d = ws.alloc(DType::I32, {1});
+                Tensor r_d  = ws.alloc(DType::I32, {1});
+                Tensor bi_d = ws.alloc(DType::I32, {512, 1, 1});
+                Tensor bc_d = ws.alloc(DType::I32, {1, 1});
+                Tensor o_d  = ws.alloc(DType::BF16, {kD, q_heads, 1, 1});
+                CUDA_CHECK(cudaMemcpyAsync(q_d.data, q1.data(), q1.size() * 2, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemsetAsync(g_d.data, 0, g_d.bytes(), stream));
+                CUDA_CHECK(cudaMemcpyAsync(p_d.data, &pos1, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(vc_d.data, &vc_one, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(r_d.data, &row0, 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(bi_d.data, bids.data(), bids.size() * 4, cudaMemcpyHostToDevice, stream));
+                CUDA_CHECK(cudaMemcpyAsync(bc_d.data, &bcnt, 4, cudaMemcpyHostToDevice, stream));
+                qsa_sparse_gqa(q_d, g_d, qcv.main, {p_d, vc_d, r_d}, {bi_d, bc_d},
+                               ContextBucket::K2, ws, o_d, exec);
+                std::vector<__nv_bfloat16> o_h(q_heads * kD);
+                CUDA_CHECK(cudaMemcpyAsync(o_h.data(), o_d.data, o_h.size() * 2, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                std::vector<float> ref;
+                cpu_qsa_sparse_attn(kr, vr, q1, g1, 0, 1, bids.data(), 0, ref);
+                check_close("QSA W=1 mixed-mag Q", o_h, ref, 0.02, 0.02);
+            }
+        }
+    }
+}
+
 } // namespace
 
 int main() {
@@ -1196,6 +2469,7 @@ int main() {
         run_single_seq_suite(ctx, 16, 2);
         run_multibatch_and_ragged_suite(ctx);
         run_qsa_int4_suite(ctx);
+        run_hardening_regression_suite(ctx);
 
         std::printf("ALL ninfer_int4_v100_test PASSED!\n");
         return 0;
