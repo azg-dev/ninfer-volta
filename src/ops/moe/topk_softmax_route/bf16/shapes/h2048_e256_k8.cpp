@@ -7,7 +7,7 @@ namespace ninfer::ops::detail::moe_route {
 namespace {
 constexpr int kMmaFirst = NINFER_TARGET_SPARK ? 9 : 33;
 #if NINFER_TARGET_V100
-constexpr std::array kBoundaries{2, kMmaFirst, 128};
+constexpr std::array kBoundaries{2, kMmaFirst, 128, 640};
 #else
 constexpr std::array kBoundaries{2, kMmaFirst};
 #endif

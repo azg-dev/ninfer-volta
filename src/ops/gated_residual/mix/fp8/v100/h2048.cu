@@ -101,7 +101,6 @@ __device__ __forceinline__ float apply_fp8_scale_bits_256(float dot, unsigned bf
 __device__ __forceinline__ bool down_err_may_flip_bf16_silu(float acc, float dn_err_bound,
                                                             __nv_bfloat16 row_scale) {
     if (!isfinite(dn_err_bound) || !isfinite(acc)) return true;
-    if (dn_err_bound > 1e-5f * fabsf(acc)) return true;
     const unsigned sc_bits = unsigned(__bfloat16_as_ushort(row_scale)) & 0x7fffu;
     if (sc_bits == 0u) return false;
     const float x_hat  = apply_fp8_row_scale_64(acc, row_scale);
@@ -494,15 +493,25 @@ __global__ __launch_bounds__(256) void hc_down_reduce_v100_kernel(
     const float z_err_bound   = 3.5f * z_err_l1;
     const bool need_fb =
         (z_err_bound > 0.0f) && down_err_may_flip_bf16_silu(acc, z_err_bound, dn_sc);
-    if (__builtin_expect(need_fb, false)) {
-        acc            = 0.0f;
+    const int lane   = row & 31;
+    unsigned fb_mask = __ballot_sync(0xffffffffu, need_fb);
+    if (__builtin_expect(fb_mask != 0u, false)) {
         const auto* zx = z_bf16 + std::int64_t(tok) * kTotal;
-        const auto* wr = codes + std::int64_t(row) * kTotal;
-        for (int k = 0; k < kTotal; k += 16) {
-            const uint4 w  = __ldg(reinterpret_cast<const uint4*>(wr + k));
-            const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(zx + k));
-            const uint4 a1 = __ldg(reinterpret_cast<const uint4*>(zx + k + 8));
-            acc            = dot_fp8_bf16_k16(acc, w, a0, a1);
+        while (fb_mask != 0u) {
+            const int fb_lane = __ffs(fb_mask) - 1;
+            fb_mask &= fb_mask - 1u;
+            const int fb_row = (row & ~31) + fb_lane;
+            const auto* wr   = codes + std::int64_t(fb_row) * kTotal;
+            float sum        = 0.0f;
+            for (int k = lane * 16; k < kTotal; k += 32 * 16) {
+                const uint4 w  = __ldg(reinterpret_cast<const uint4*>(wr + k));
+                const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(zx + k));
+                const uint4 a1 = __ldg(reinterpret_cast<const uint4*>(zx + k + 8));
+                sum            = dot_fp8_bf16_k16(sum, w, a0, a1);
+            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+            if (lane == fb_lane) acc = sum;
         }
     }
     const __nv_bfloat16 u_bf = common::bf16_rn(common::silu(apply_fp8_row_scale_64(acc, dn_sc)));
@@ -1644,28 +1653,39 @@ __global__ __launch_bounds__(256, 4) void hc_gates_prefill_v100_kernel(
     const bool row_fb =
         (z_fb[tok] != 0u) ||
         (z_err_bound > 0.0f && down_err_may_flip_bf16_silu(acc, z_err_bound, dn_sc));
-    if (__builtin_expect(row_fb, false)) {
-        acc            = 0.0f;
-        const auto* wr = dn_codes + std::int64_t(row) * kTotal;
-        if constexpr (FusedFallback) {
-            for (int s = 0; s < kStreams; ++s) {
-                const float inv = stream_inv[std::int64_t(tok) * kStreams + s];
-                for (int d = 0; d < kWidth; d += 16) {
-                    const uint4 w  = __ldg(reinterpret_cast<const uint4*>(wr + s * kWidth + d));
-                    const uint4 a0 = reconstruct_z_norm_u4(residual, norm_weight, inv, g_tok, s, d);
-                    const uint4 a1 =
-                        reconstruct_z_norm_u4(residual, norm_weight, inv, g_tok, s, d + 8);
-                    acc = dot_fp8_bf16_k16(acc, w, a0, a1);
+    const int lane   = row & 31;
+    unsigned fb_mask = __ballot_sync(0xffffffffu, row_fb);
+    if (__builtin_expect(fb_mask != 0u, false)) {
+        while (fb_mask != 0u) {
+            const int fb_lane = __ffs(fb_mask) - 1;
+            fb_mask &= fb_mask - 1u;
+            const int fb_row = (row & ~31) + fb_lane;
+            const auto* wr   = dn_codes + std::int64_t(fb_row) * kTotal;
+            float sum        = 0.0f;
+            if constexpr (FusedFallback) {
+                for (int s = 0; s < kStreams; ++s) {
+                    const float inv = stream_inv[std::int64_t(tok) * kStreams + s];
+                    for (int d = lane * 16; d < kWidth; d += 32 * 16) {
+                        const uint4 w = __ldg(reinterpret_cast<const uint4*>(wr + s * kWidth + d));
+                        const uint4 a0 =
+                            reconstruct_z_norm_u4(residual, norm_weight, inv, g_tok, s, d);
+                        const uint4 a1 =
+                            reconstruct_z_norm_u4(residual, norm_weight, inv, g_tok, s, d + 8);
+                        sum = dot_fp8_bf16_k16(sum, w, a0, a1);
+                    }
+                }
+            } else {
+                const auto* zx = z_bf16 + std::int64_t(g_tok) * kTotal;
+                for (int k = lane * 16; k < kTotal; k += 32 * 16) {
+                    const uint4 w  = __ldg(reinterpret_cast<const uint4*>(wr + k));
+                    const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(zx + k));
+                    const uint4 a1 = __ldg(reinterpret_cast<const uint4*>(zx + k + 8));
+                    sum            = dot_fp8_bf16_k16(sum, w, a0, a1);
                 }
             }
-        } else {
-            const auto* zx = z_bf16 + std::int64_t(g_tok) * kTotal;
-            for (int k = 0; k < kTotal; k += 16) {
-                const uint4 w  = __ldg(reinterpret_cast<const uint4*>(wr + k));
-                const uint4 a0 = __ldg(reinterpret_cast<const uint4*>(zx + k));
-                const uint4 a1 = __ldg(reinterpret_cast<const uint4*>(zx + k + 8));
-                acc            = dot_fp8_bf16_k16(acc, w, a0, a1);
-            }
+#pragma unroll
+            for (int d = 16; d > 0; d >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, d);
+            if (lane == fb_lane) acc = sum;
         }
     }
 

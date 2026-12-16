@@ -29,6 +29,8 @@ struct RouteStorage {
 };
 
 #if NINFER_TARGET_V100
+inline constexpr int kV100RouterCublasMinTokens = 640;
+
 inline constexpr int v100_router_cublas_max_slice(int experts) noexcept {
     return experts <= 256 ? 4096 : 2048;
 }
@@ -61,7 +63,7 @@ RouteStorage allocate_route(Arena& arena, const RouterPlan& plan, int tokens, in
     auto scores = arena.alloc(DType::FP32, {rows, tokens});
     RouteStorage out{static_cast<float*>(scores.data)};
 #if NINFER_TARGET_V100
-    if (plan.algorithm == RouterAlgorithm::Mma && tokens >= 128 &&
+    if (plan.algorithm == RouterAlgorithm::Mma && tokens >= kV100RouterCublasMinTokens &&
         (experts == 256 || experts == 512)) {
         const std::size_t bytes = v100_router_cublas_bytes(tokens, experts);
         out.cublas_scratch      = arena.alloc_bytes(bytes, 256).data;

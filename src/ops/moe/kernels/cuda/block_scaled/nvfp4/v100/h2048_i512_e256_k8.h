@@ -21,8 +21,9 @@ inline constexpr int kDecodeGrouped = 64;
 inline constexpr int kSliceTokens   = 8192;
 
 inline constexpr std::array kAllocationBoundaries{kDecode + 1, kDecodeGrouped, kDecodeGrouped + 1,
-                                                  128,         512,            513,
-                                                  1024,        1025};
+                                                  128,         256,            512,
+                                                  513,         640,            1024,
+                                                  1025};
 
 inline int job_columns(int tokens) {
     return tokens <= kDecodeGrouped ? 8 : (tokens <= 512 ? 32 : 64);
