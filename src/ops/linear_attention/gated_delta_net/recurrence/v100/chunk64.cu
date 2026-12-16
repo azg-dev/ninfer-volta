@@ -180,54 +180,57 @@ __device__ __forceinline__ Pow2Combined combine_pow2_pair(float inv_a, float inv
     const unsigned ub = __float_as_uint(inv_b);
     if (__builtin_expect((ua == 0u) || (ub == 0u), false)) return {0.0f, true};
     const int exp_sum = int(ua >> 23) + int(ub >> 23) - 127;
-    if (__builtin_expect(exp_sum >= 1 && exp_sum <= 254, true)) {
+    // Upper bound 220 (2^93) guarantees |hmma_acc * scale| <= 2^31 * 2^93 = 2^124 < FLT_MAX
+    // for all valid scaled inputs, making FP32 power-of-2 rescaling bit-exact without overflow.
+    if (__builtin_expect(exp_sum >= 1 && exp_sum <= 220, true)) {
         return {__uint_as_float(static_cast<unsigned>(exp_sum) << 23), true};
     }
     return {0.0f, false};
 }
 
-__device__ __noinline__ float mul_pow2_pair_cold_f64(float acc, float inv_a, float inv_b) {
-    return static_cast<float>(static_cast<double>(acc) * static_cast<double>(inv_a) *
-                              static_cast<double>(inv_b));
-}
+__device__ __noinline__ double exp_cold_f64(double x) { return exp(x); }
 
-__device__ __noinline__ float apply_pow2_prefix_cold_f64(float raw, float inv_a, float inv_s,
-                                                         double g_pref, float mant) {
-    return static_cast<float>(static_cast<double>(raw) * static_cast<double>(inv_a) *
-                              static_cast<double>(inv_s) * exp(g_pref) * static_cast<double>(mant));
-}
-
-__device__ __noinline__ float state_decay_update_cold_f64(float st, double g_total, float upd,
-                                                          float inv_k, float inv_ds) {
-    const double u =
-        static_cast<double>(upd) * static_cast<double>(inv_k) * static_cast<double>(inv_ds);
-    return static_cast<float>(fma(static_cast<double>(st), exp(g_total), u));
-}
-
-__device__ __forceinline__ float apply_pow2_pair(float acc, Pow2Combined c, float inv_a,
-                                                 float inv_b) {
-    if (__builtin_expect(c.fast, true)) {
-        const float v = acc * c.scale;
-        if (__builtin_expect(isfinite(v) || !isfinite(acc), true)) return v;
+template <bool Normalize>
+__device__ __noinline__ unsigned gram10_block_cold_f64(
+    float* dst, const __nv_bfloat16* a_base, const __nv_bfloat16* k_base, int qk_heads,
+    int packed) {
+    const int lane        = packed & 31;
+    const int cb          = (packed >> 5) & 3;
+    const int rb          = (packed >> 7) & 3;
+    const int length      = packed >> 9;
+    const auto tok_stride = std::int64_t(qk_heads) * kStateDim;
+    unsigned gram_bad     = 0u;
+    for (int idx = lane; idx < 256; idx += 32) {
+        const int ar = rb * 16 + (idx >> 4);
+        const int br = cb * 16 + (idx & 15);
+        double sum   = 0.0;
+        if (ar < length && br < length) {
+            const auto* ap  = a_base + std::int64_t(ar) * tok_stride;
+            const auto* bp  = k_base + std::int64_t(br) * tok_stride;
+            const double na = Normalize ? norm_inv_f64_row(ap) : 1.0;
+            const double nb = Normalize ? norm_inv_f64_row(bp) : 1.0;
+            for (int d = 0; d < kStateDim; ++d) {
+                sum = fma(static_cast<double>(__bfloat162float(ap[d])) * na,
+                          static_cast<double>(__bfloat162float(bp[d])) * nb, sum);
+            }
+        }
+        const float val = static_cast<float>(sum);
+        if (!isfinite(val) || (val == 0.0f && sum != 0.0)) gram_bad = 1u;
+        dst[idx] = val;
     }
-    return mul_pow2_pair_cold_f64(acc, inv_a, inv_b);
-}
-
-__device__ __forceinline__ float rescale_pow2_pair(float acc, float inv_a, float inv_b) {
-    return apply_pow2_pair(acc, combine_pow2_pair(inv_a, inv_b), inv_a, inv_b);
+    return gram_bad;
 }
 
 struct HeadInvScratch {
     double g_prefix[kChunkSize64]; //    512 B (FP64 avoids cancellation for large negative g)
-    float g_raw[kChunkSize64];     //    256 B (exact interval sum when |g| > 1e6)
     float beta[kChunkSize64];      //    256 B
     float L[kLowerBlocks64][256];  // 10,240 B
     float T[kLowerBlocks64][256];  // 10,240 B
     float tmp[2][256];             //  2,048 B
     std::uint32_t fp32_mask;       //      4 B
-    std::uint32_t g_extreme;       //      4 B
+    std::uint32_t strict_sub;      //      4 B
     std::uint32_t seq_flags;       //      4 B (bit 4: exact seq f64, bit 8: wide decay)
-    std::uint32_t mqk_max_bits;    //      4 B -> 23,568 B
+    std::uint32_t mqk_max_bits;    //      4 B -> 23,312 B
 };
 
 struct Prepare64Gram {
@@ -499,14 +502,20 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
     }
     __syncthreads();
 
-    // 2a. Compute 10 lower-triangular QK^T blocks -> sm.qk (then u.gram.q_h is dead!).
+    // 2. Compute 10 lower-triangular QK^T blocks -> sm.qk, then KK^T -> sm.u.inv.kk (2 passes).
+    // Folding into a 2-iteration loop halves Gram SASS footprint and keeps I-cache hot.
     const int qp = (lane >> 2) & 3;
     const int h  = lane >> 4;
     const int t  = lane & 3;
-    const auto compute_gram10 = [&](bool is_qk, float (*dst_blocks)[256]) {
-        const bool use_hmma = (is_qk ? ok_q : ok_k) && ok_k;
-        const float* ma     = is_qk ? sm.q_mant : sm.k_mant;
-        unsigned gram_bad   = 0u;
+#pragma unroll 1
+    for (int pass = 0; pass < 2; ++pass) {
+        const bool is_qk       = (pass == 0);
+        float (*dst_blocks)[256] = is_qk ? sm.qk : sm.u.inv.kk;
+        const bool use_hmma    = (is_qk ? ok_q : ok_k) && ok_k;
+        const float* ma        = is_qk ? sm.q_mant : sm.k_mant;
+        const float inv_a      = is_qk ? inv_q : inv_k;
+        const Pow2Combined cmb = combine_pow2_pair(inv_a, inv_k);
+        unsigned gram_bad      = 0u;
         for (int blk = warp; blk < kLowerBlocks64; blk += 8) {
             const int rb = block_row(blk);
             const int cb = block_col(blk);
@@ -524,66 +533,49 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
                     hmma_rc(acc, a8.x, a8.y, b8.x, b8.y);
                     hmma_rc(acc, a8.z, a8.w, b8.z, b8.w);
                 }
-                const float inv_a = is_qk ? inv_q : inv_k;
-                const int r0      = (qp >> 1) * 8 + (lane & 1) + 4 * h;
-                const int r1      = r0 + 2;
-                const int c0      = (qp & 1) * 8 + (lane & 2);
-                const auto emit   = [&](int r, int c, float raw) {
-                    const float base  = rescale_pow2_pair(raw, inv_a, inv_k);
-                    const float mprod = ma[rb * 16 + r] * sm.k_mant[cb * 16 + c];
-                    const float out_v = base * mprod;
-                    const float val =
-                        __builtin_expect(isfinite(out_v) || !isfinite(raw), true)
-                            ? out_v
-                            : static_cast<float>(static_cast<double>(raw) *
+                const int r0 = (qp >> 1) * 8 + (lane & 1) + 4 * h;
+                const int r1 = r0 + 2;
+                const int c0 = (qp & 1) * 8 + (lane & 2);
+                const float ma0 = ma[rb * 16 + r0];
+                const float ma1 = ma[rb * 16 + r1];
+                const float km0 = sm.k_mant[cb * 16 + c0 + 0];
+                const float km1 = sm.k_mant[cb * 16 + c0 + 1];
+                const float km4 = sm.k_mant[cb * 16 + c0 + 4];
+                const float km5 = sm.k_mant[cb * 16 + c0 + 5];
+                const auto emit = [&](int r, int c, float raw, float mprod) {
+                    float val;
+                    if (__builtin_expect(cmb.fast, true)) {
+                        val = (raw * cmb.scale) * mprod;
+                    } else {
+                        val = static_cast<float>(static_cast<double>(raw) *
                                                  static_cast<double>(inv_a) *
                                                  static_cast<double>(inv_k) *
-                                                 static_cast<double>(ma[rb * 16 + r]) *
-                                                 static_cast<double>(sm.k_mant[cb * 16 + c]));
+                                                 static_cast<double>(mprod));
+                    }
                     if (!isfinite(val) || (val == 0.0f && raw != 0.0f && mprod != 0.0f)) {
                         gram_bad = 1u;
                     }
                     dst[r * 16 + c] = val;
                 };
-                emit(r0, c0 + 0, acc[0]);
-                emit(r0, c0 + 1, acc[1]);
-                emit(r1, c0 + 0, acc[2]);
-                emit(r1, c0 + 1, acc[3]);
-                emit(r0, c0 + 4, acc[4]);
-                emit(r0, c0 + 5, acc[5]);
-                emit(r1, c0 + 4, acc[6]);
-                emit(r1, c0 + 5, acc[7]);
+                emit(r0, c0 + 0, acc[0], ma0 * km0);
+                emit(r0, c0 + 1, acc[1], ma0 * km1);
+                emit(r1, c0 + 0, acc[2], ma1 * km0);
+                emit(r1, c0 + 1, acc[3], ma1 * km1);
+                emit(r0, c0 + 4, acc[4], ma0 * km4);
+                emit(r0, c0 + 5, acc[5], ma0 * km5);
+                emit(r1, c0 + 4, acc[6], ma1 * km4);
+                emit(r1, c0 + 5, acc[7], ma1 * km5);
             } else {
-                const __nv_bfloat16* asrc = is_qk ? args.q : args.k;
-                for (int idx = lane; idx < 256; idx += 32) {
-                    const int ar = rb * 16 + (idx >> 4);
-                    const int br = cb * 16 + (idx & 15);
-                    double sum   = 0.0;
-                    if (ar < length && br < length) {
-                        const auto ao   = (std::int64_t(start + ar) * args.qk_heads + qh) * kStateDim;
-                        const auto bo   = (std::int64_t(start + br) * args.qk_heads + qh) * kStateDim;
-                        const double na = Normalize ? norm_inv_f64_row(asrc + ao) : 1.0;
-                        const double nb = Normalize ? norm_inv_f64_row(args.k + bo) : 1.0;
-                        for (int d = 0; d < kStateDim; ++d) {
-                            sum = fma(static_cast<double>(__bfloat162float(asrc[ao + d])) * na,
-                                      static_cast<double>(__bfloat162float(args.k[bo + d])) * nb,
-                                      sum);
-                        }
-                    }
-                    const float val = static_cast<float>(sum);
-                    if (!isfinite(val) || (val == 0.0f && sum != 0.0)) gram_bad = 1u;
-                    dst[idx] = val;
-                }
+                const auto base_off = (std::int64_t(start) * args.qk_heads + qh) * kStateDim;
+                const int packed    = (length << 9) | (rb << 7) | (cb << 5) | lane;
+                gram_bad |= gram10_block_cold_f64<Normalize>(
+                    dst, (is_qk ? args.q : args.k) + base_off, args.k + base_off, args.qk_heads,
+                    packed);
             }
         }
         if (__any_sync(0xffffffffu, gram_bad != 0u) && lane == 0) atomicOr(&sm.chunk_qk_ok, 4u);
-    };
-
-    compute_gram10(true, sm.qk);
-    __syncthreads();
-    // 2b. Compute 10 lower-triangular KK^T blocks -> sm.u.inv.kk (zero overlap with u.gram.k_h!).
-    compute_gram10(false, sm.u.inv.kk);
-    __syncthreads();
+        __syncthreads();
+    }
 
     // 3. Process each value head in this Q/K group using ALL 8 warps (256 threads) cooperatively!
     auto& hs        = sm.u.inv.head;
@@ -605,8 +597,6 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
                 head;
             const float g0_f   = lane < length ? args.g[off0] : 0.0f;
             const float g1_f   = (lane + 32) < length ? args.g[off1] : 0.0f;
-            hs.g_raw[lane]     = g0_f;
-            hs.g_raw[lane + 32] = g1_f;
             const float b0_f   = lane < length ? args.beta[off0] : 0.0f;
             const float b1_f   = (lane + 32) < length ? args.beta[off1] : 0.0f;
             hs.beta[lane]      = b0_f;
@@ -637,8 +627,8 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
             const double mid = __shfl_sync(0xffffffffu, g0, 31);
             g1 += mid;
             const double last      = __shfl_sync(0xffffffffu, g1, 31);
-            hs.g_prefix[lane]      = g0;
-            hs.g_prefix[lane + 32] = g1;
+            hs.g_prefix[lane]      = g0 * double(common::kLog2E);
+            hs.g_prefix[lane + 32] = g1 * double(common::kLog2E);
             double g_min = fmin(0.0, fmin(g0, g1));
             double g_max = fmax(0.0, fmax(g0, g1));
 #pragma unroll
@@ -647,78 +637,57 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
                 g_max = fmax(g_max, __shfl_xor_sync(0xffffffffu, g_max, off));
             }
             const double g_span = g_max - g_min;
+            unsigned sfl        = 0u;
+            if (g_ext != 0u || !isfinite(g_span) || g_max > 80.0 ||
+                (!Normalize && (sm.chunk_qk_ok & 3u) != 3u) ||
+                (g_span > 80.0 &&
+                 (!Normalize || beta_ext != 0u || (sm.chunk_qk_ok & 3u) != 3u))) {
+                sfl = 4u;
+            } else if (g_span > 80.0) {
+                sfl = 8u;
+            }
             if (lane == 0) {
                 hs.fp32_mask    = 0u;
-                const unsigned strict_sub =
-                    (!Normalize || beta_ext != 0u || g_max > 0.0) ? 2u : 0u;
-                hs.g_extreme    = g_ext | strict_sub;
+                hs.strict_sub   = (!Normalize || beta_ext != 0u || g_max > 0.0) ? 1u : 0u;
                 hs.mqk_max_bits = 0u;
-                unsigned sfl    = 0u;
-                if (g_ext != 0u || !isfinite(g_span) || g_max > 80.0 ||
-                    (!Normalize && (sm.chunk_qk_ok & 3u) != 3u) ||
-                    (g_span > 80.0 && (!Normalize || beta_ext != 0u || (sm.chunk_qk_ok & 3u) != 3u))) {
-                    sfl = 4u;
-                } else if (g_span > 80.0) {
-                    sfl = 8u;
-                }
-                hs.seq_flags   = sfl;
-                control->q_inv = sm.chunk_q_inv;
-                control->k_inv = sm.chunk_k_inv;
-                control->qk_ok = sm.chunk_qk_ok;
+                hs.seq_flags    = sfl;
+                control->q_inv  = sm.chunk_q_inv;
+                control->k_inv  = sm.chunk_k_inv;
+                control->qk_ok  = sm.chunk_qk_ok | sfl;
             }
-            __syncwarp();
-            float pf0, pf1, sf0, sf1;
-            double gp0 = g0, gp1 = g1;
-            if (__builtin_expect(g_ext == 0u, true)) {
-                pf0 = common::exp2_approx(static_cast<float>(g0 * double(common::kLog2E)));
-                pf1 = common::exp2_approx(static_cast<float>(g1 * double(common::kLog2E)));
-                sf0 = common::exp2_approx(static_cast<float>((last - g0) * double(common::kLog2E)));
-                sf1 = common::exp2_approx(static_cast<float>((last - g1) * double(common::kLog2E)));
-            } else {
-                const auto exact_sum_d = [&](int lo, int hi) {
-                    double s = 0.0;
-                    for (int t = lo; t <= hi; ++t) s += static_cast<double>(hs.g_raw[t]);
-                    return s;
-                };
-                gp0 = exact_sum_d(0, lane);
-                gp1 = exact_sum_d(0, lane + 32);
-                pf0 = static_cast<float>(exp(gp0));
-                pf1 = static_cast<float>(exp(gp1));
-                sf0 = static_cast<float>(exp(exact_sum_d(lane + 1, kChunkSize64 - 1)));
-                sf1 = static_cast<float>(exp(exact_sum_d(lane + 33, kChunkSize64 - 1)));
+            if (__builtin_expect((sfl & 4u) == 0u, true)) {
+                const float pf0 =
+                    common::exp2_approx(static_cast<float>(g0 * double(common::kLog2E)));
+                const float pf1 =
+                    common::exp2_approx(static_cast<float>(g1 * double(common::kLog2E)));
+                const float sf0 =
+                    common::exp2_approx(static_cast<float>((last - g0) * double(common::kLog2E)));
+                const float sf1 =
+                    common::exp2_approx(static_cast<float>((last - g1) * double(common::kLog2E)));
+                if (lane == 31) control->g_total = g1;
+                control->prefix[lane]            = pf0;
+                control->prefix[lane + 32]       = pf1;
+                control->key_prefix[lane]        = pf0 * sm.k_mant[lane];
+                control->key_prefix[lane + 32]   = pf1 * sm.k_mant[lane + 32];
+                control->query_prefix[lane]      = pf0 * sm.q_mant[lane];
+                control->query_prefix[lane + 32] = pf1 * sm.q_mant[lane + 32];
+                control->suffix[lane]            = sf0 * sm.k_mant[lane];
+                control->suffix[lane + 32]       = sf1 * sm.k_mant[lane + 32];
             }
-            fb->g_prefix_f64[lane]      = gp0;
-            fb->g_prefix_f64[lane + 32] = gp1;
-            fb->q_mant[lane]            = sm.q_mant[lane];
-            fb->q_mant[lane + 32]       = sm.q_mant[lane + 32];
-            fb->k_mant[lane]            = sm.k_mant[lane];
-            fb->k_mant[lane + 32]       = sm.k_mant[lane + 32];
-            if (lane == 31) control->g_total = gp1;
-            control->prefix[lane]            = pf0;
-            control->prefix[lane + 32]       = pf1;
-            control->key_prefix[lane]        = pf0 * sm.k_mant[lane];
-            control->key_prefix[lane + 32]   = pf1 * sm.k_mant[lane + 32];
-            control->query_prefix[lane]      = pf0 * sm.q_mant[lane];
-            control->query_prefix[lane + 32] = pf1 * sm.q_mant[lane + 32];
-            control->suffix[lane]            = sf0 * sm.k_mant[lane];
-            control->suffix[lane + 32]       = sf1 * sm.k_mant[lane + 32];
         }
         __syncthreads();
+        if (__builtin_expect((hs.seq_flags & 4u) != 0u, false)) {
+            __syncthreads();
+            continue;
+        }
 
         // 3a. Build L and emit packed half2 mqk_h across all 8 warps.
-        const bool g_ext_blk  = (hs.g_extreme & 1u) != 0u;
-        const bool strict_sub = (hs.g_extreme & 2u) != 0u;
+        const bool strict_sub = (hs.strict_sub != 0u);
         const auto decay_rc   = [&](int r_abs, int c_abs) -> float {
             if (r_abs < c_abs) return 0.f;
             if (r_abs == c_abs) return 1.0f;
-            if (__builtin_expect(!g_ext_blk, true)) {
-                return common::exp2_approx(
-                    static_cast<float>((hs.g_prefix[r_abs] - hs.g_prefix[c_abs]) *
-                                       double(common::kLog2E)));
-            }
-            double diff = 0.0;
-            for (int t = c_abs + 1; t <= r_abs; ++t) diff += static_cast<double>(hs.g_raw[t]);
-            return static_cast<float>(exp(diff));
+            return common::exp2_approx(
+                static_cast<float>(hs.g_prefix[r_abs] - hs.g_prefix[c_abs]));
         };
         for (int blk = warp; blk < kLowerBlocks64; blk += 8) {
             const int rb = block_row(blk);
@@ -820,8 +789,8 @@ __global__ __launch_bounds__(256, 2) void prepare64_kernel(
 
         // 3b. Exact FP32 4x16 block triangular inversion with ALL 8 warps (256 threads).
         if (warp < 4) {
-            constexpr int kDiag[4]{0, 2, 5, 9};
-            warp_invert_diag16(hs.T[kDiag[warp]], hs.L[kDiag[warp]], lane);
+            const int diag_blk = (warp * (warp + 3)) >> 1; // 0, 2, 5, 9
+            warp_invert_diag16(hs.T[diag_blk], hs.L[diag_blk], lane);
         }
         __syncthreads();
 
@@ -1164,62 +1133,72 @@ __device__ __noinline__ float4 accumulate_subblock_row_cold_f64(
 }
 
 template <bool Normalize>
-__device__ __noinline__ float4 phase1_row_cold_f64(
-    const float* state_f, const half* qk_h, const __nv_bfloat16* raw, float inv_a, double g_pref,
-    float mant, bool use_staged, bool is_q, int r, int tok, int tokens, int qk_heads, int qh,
-    int c_col) {
-    double d0 = 0.0, d1 = 0.0, d4 = 0.0, d5 = 0.0;
-    if (tok < tokens) {
-        const auto ro   = (std::int64_t(tok) * qk_heads + qh) * kStateDim;
-        const double rn = (!use_staged && Normalize) ? norm_inv_f64_row(raw + ro) : 1.0;
-        for (int k = 0; k < kStateDim; ++k) {
-            double av;
-            if (use_staged) {
-                const int sw = r * kStateDim + swiz_d128(r, k);
-                const half h = is_q ? __ldg(qk_h + sw) : qk_h[sw];
-                av           = static_cast<double>(__half2float(h)) * static_cast<double>(inv_a);
-            } else {
-                av = static_cast<double>(__bfloat162float(raw[ro + k])) * rn;
+__device__ __noinline__ double phase1_pref_cold_f64(
+    const float* g_base, const __nv_bfloat16* qk_row, int value_heads, int count) {
+    double g_pref = 0.0;
+    for (int k = 0; k < count; ++k) {
+        g_pref += static_cast<double>(g_base[std::int64_t(k) * value_heads]);
+    }
+    double mant = 1.0;
+    if constexpr (Normalize) {
+        if (qk_row != nullptr) {
+            float ss = 0.f;
+            for (int d = 0; d < kStateDim; ++d) {
+                const float v = __bfloat162float(qk_row[d]);
+                ss            = fmaf(v, v, ss);
             }
-            d0 = fma(av, static_cast<double>(state_f[k * 32 + c_col + 0]), d0);
-            d1 = fma(av, static_cast<double>(state_f[k * 32 + c_col + 1]), d1);
-            d4 = fma(av, static_cast<double>(state_f[k * 32 + c_col + 4]), d4);
-            d5 = fma(av, static_cast<double>(state_f[k * 32 + c_col + 5]), d5);
+            mant = static_cast<double>(mantissa_part(rsqrtf(ss + kNormEps)));
         }
     }
-    const double pref = exp(g_pref) * static_cast<double>(mant);
+    return exp(g_pref) * mant;
+}
+
+template <bool Normalize>
+__device__ __noinline__ float4 phase1_row_cold_f64(
+    const float* state_col, const __nv_bfloat16* qk_row, const float* g_base, int value_heads,
+    int count) {
+    double d0 = 0.0, d1 = 0.0, d4 = 0.0, d5 = 0.0;
+    if (qk_row != nullptr) {
+        const double rn = Normalize ? norm_inv_f64_row(qk_row) : 1.0;
+        for (int k = 0; k < kStateDim; ++k) {
+            const double av = static_cast<double>(__bfloat162float(qk_row[k])) * rn;
+            d0              = fma(av, static_cast<double>(state_col[k * 32 + 0]), d0);
+            d1              = fma(av, static_cast<double>(state_col[k * 32 + 1]), d1);
+            d4              = fma(av, static_cast<double>(state_col[k * 32 + 4]), d4);
+            d5              = fma(av, static_cast<double>(state_col[k * 32 + 5]), d5);
+        }
+    }
+    double g_pref = 0.0;
+    for (int k = 0; k < count; ++k) {
+        g_pref += static_cast<double>(g_base[std::int64_t(k) * value_heads]);
+    }
+    const double pref = exp(g_pref);
     return make_float4(static_cast<float>(d0 * pref), static_cast<float>(d1 * pref),
                        static_cast<float>(d4 * pref), static_cast<float>(d5 * pref));
 }
 
 template <bool Normalize>
 __device__ __noinline__ float4 phase4_row_cold_f64(
-    const half* kt_h, const __nv_bfloat16* k_raw, const float (*d_f)[33], const float* suffix,
-    const double* g_prefix_f64, const float* k_mant, float inv_k, float decay, double g_total,
-    bool ok_k, int row, int c_tok0, int tokens, int qk_heads, int qh, int c_col, float4 st_old) {
-    double u0 = 0.0, u1 = 0.0, u4 = 0.0, u5 = 0.0;
-    for (int k = 0; k < kChunkSize64; ++k) {
-        const int tok = c_tok0 + k;
-        if (tok >= tokens) break;
-        const float sf_f = suffix[k];
-        const double sf =
-            (sf_f > 0.0f) ? static_cast<double>(sf_f)
-                          : (exp(g_total - g_prefix_f64[k]) * static_cast<double>(k_mant[k]));
-        double kr;
-        if (ok_k) {
-            kr = static_cast<double>(__half2float(kt_h[row * kChunkSize64 + swiz_t64(row, k)])) *
-                 static_cast<double>(inv_k);
-        } else {
-            const auto ko   = (std::int64_t(tok) * qk_heads + qh) * kStateDim;
-            const double kn = Normalize ? norm_inv_f64_row(k_raw + ko) : 1.0;
-            kr              = static_cast<double>(__bfloat162float(k_raw[ko + row])) * kn;
-        }
-        u0 = fma(kr, static_cast<double>(d_f[k][c_col + 0]) * sf, u0);
-        u1 = fma(kr, static_cast<double>(d_f[k][c_col + 1]) * sf, u1);
-        u4 = fma(kr, static_cast<double>(d_f[k][c_col + 4]) * sf, u4);
-        u5 = fma(kr, static_cast<double>(d_f[k][c_col + 5]) * sf, u5);
+    const __nv_bfloat16* k_base, const float* d_col, const float* g_base, int qk_heads,
+    int value_heads, int len_row, float4 st_old) {
+    double u0             = 0.0, u1 = 0.0, u4 = 0.0, u5 = 0.0;
+    const int row         = len_row & 255;
+    const int len         = len_row >> 8;
+    const auto tok_stride = std::int64_t(qk_heads) * kStateDim;
+    double g_suf          = 0.0;
+    for (int k = len - 1; k >= 0; --k) {
+        const double sf = exp(g_suf);
+        const auto* kp  = k_base + std::int64_t(k) * tok_stride;
+        const double kn = Normalize ? norm_inv_f64_row(kp) : 1.0;
+        const double kr = static_cast<double>(__bfloat162float(kp[row])) * kn;
+        const float* dp = d_col + k * 33;
+        u0              = fma(kr, static_cast<double>(dp[0]) * sf, u0);
+        u1              = fma(kr, static_cast<double>(dp[1]) * sf, u1);
+        u4              = fma(kr, static_cast<double>(dp[4]) * sf, u4);
+        u5              = fma(kr, static_cast<double>(dp[5]) * sf, u5);
+        g_suf += static_cast<double>(g_base[std::int64_t(k) * value_heads]);
     }
-    const double dd = (decay > 0.0f) ? static_cast<double>(decay) : exp(g_total);
+    const double dd = exp(g_suf);
     return make_float4(static_cast<float>(fma(static_cast<double>(st_old.x), dd, u0)),
                        static_cast<float>(fma(static_cast<double>(st_old.y), dd, u1)),
                        static_cast<float>(fma(static_cast<double>(st_old.z), dd, u4)),
@@ -1249,19 +1228,38 @@ __device__ __forceinline__ void accumulate_subblock_8x32(
         hmma_rr(sub, a1.x, a1.y, b2.x, b2.y);
         hmma_rr(sub, a1.z, a1.w, b3.x, b3.y);
         const Pow2Combined comb = combine_pow2_pair(mat_inv, x_inv);
+        if (__builtin_expect(comb.fast, true)) {
+            const float sc = comb.scale;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float term = apply_pow2_pair(sub[i], comb, mat_inv, x_inv);
-            if constexpr (FlagUnderflow) {
-                if (__builtin_expect(sub[i] != 0.f && mat_inv != 0.f && x_inv != 0.f &&
-                                         (__float_as_uint(term) & 0x7f800000u) == 0u,
-                                     false)) {
-                    acc[i] = __int_as_float(0x7f800000);
+            for (int i = 0; i < 8; ++i) {
+                if constexpr (FlagUnderflow) {
+                    const float term = sub[i] * sc;
+                    if (__builtin_expect(sub[i] != 0.f && mat_inv != 0.f && x_inv != 0.f &&
+                                             (__float_as_uint(term) & 0x7f800000u) == 0u,
+                                         false)) {
+                        acc[i] = __int_as_float(0x7f800000);
+                    } else {
+                        acc[i] += term;
+                    }
+                } else {
+                    acc[i] = fmaf(sub[i], sc, acc[i]);
+                }
+            }
+        } else {
+            const double inv_prod = static_cast<double>(mat_inv) * static_cast<double>(x_inv);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float term = static_cast<float>(static_cast<double>(sub[i]) * inv_prod);
+                if constexpr (FlagUnderflow) {
+                    if (sub[i] != 0.f && mat_inv != 0.f && x_inv != 0.f &&
+                        (__float_as_uint(term) & 0x7f800000u) == 0u) {
+                        acc[i] = __int_as_float(0x7f800000);
+                    } else {
+                        acc[i] += term;
+                    }
                 } else {
                     acc[i] += term;
                 }
-            } else {
-                acc[i] += term;
             }
         }
     } else {
@@ -1388,23 +1386,6 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                          (((qk_ok_flags & 3u) != 3u && max_s_cur > 1.0f) ||
                           !isfinite(max_s_cur * q_inv_c) || max_s_cur * q_inv_c > 1.0e31f ||
                           !isfinite(max_s_cur * k_inv_c) || max_s_cur * k_inv_c > 1.0e31f));
-        if (__builtin_expect(!need_seq && ((qk_ok_flags & 8u) != 0u), false)) {
-            float vmax = max_s_cur;
-            for (int u_i = 0; u_i < 2; ++u_i) {
-                const int idx = tid + u_i * 256;
-                const int r   = idx >> 3;
-                const int col = (idx & 7) << 2;
-                const int tok = c * kChunkSize64 + r;
-                if (tok < args.tokens) {
-                    const auto* vp =
-                        args.v + (std::int64_t(tok) * args.value_heads + head) * kStateDim + v0 +
-                        col;
-#pragma unroll
-                    for (int j = 0; j < 4; ++j) vmax = fmaxf(vmax, fabsf(__bfloat162float(vp[j])));
-                }
-            }
-            need_seq = (__syncthreads_or(vmax > 4096.0f || !isfinite(vmax)) != 0);
-        }
         if (__builtin_expect(!need_seq, true)) {
             do {
 
@@ -1449,6 +1430,9 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
         }
 
         // 100% coalesced uint2 V load into sm.v_b (zero WAR hazard with prior chunk's Phase 4b!).
+        // Also tracks BF16 absmax in integer registers (4096.0f == 0x4580u) so wide-decay chunks
+        // verify max(|S|,|V|) <= 4096 at barrier #1 with ZERO extra global reads or barriers!
+        unsigned v_abs_max_u = 0u;
         if constexpr (Aligned) {
 #pragma unroll
             for (int u = 0; u < 2; ++u) {
@@ -1464,6 +1448,8 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                                             v0 + col)
                         : make_uint2(0, 0);
                 *reinterpret_cast<uint2*>(&sm.v_b[r][col]) = vr;
+                v_abs_max_u = max(v_abs_max_u, max(vr.x & 0x7fffu, (vr.x >> 16) & 0x7fffu));
+                v_abs_max_u = max(v_abs_max_u, max(vr.y & 0x7fffu, (vr.y >> 16) & 0x7fffu));
             }
         } else {
 #pragma unroll 1
@@ -1480,6 +1466,8 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                                              v0 + col)
                         : make_uint2(0, 0);
                 *reinterpret_cast<uint2*>(&sm.v_b[r][col]) = vr;
+                v_abs_max_u = max(v_abs_max_u, max(vr.x & 0x7fffu, (vr.x >> 16) & 0x7fffu));
+                v_abs_max_u = max(v_abs_max_u, max(vr.y & 0x7fffu, (vr.y >> 16) & 0x7fffu));
             }
         }
 
@@ -1499,7 +1487,15 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                     __floats2half2_rn(state[mi][6] * sc_s, state[mi][7] * sc_s);
             }
         }
-        __syncthreads(); // #1: q_h, k_h, s_h, v_b ready
+        // #1: q_h, k_h, s_h, v_b ready + single-barrier wide-decay extreme-V/S check
+        if (__builtin_expect(
+                __syncthreads_or(((qk_ok_flags & 8u) != 0u) &&
+                                 (max_s_cur > 4096.0f || !isfinite(max_s_cur) ||
+                                  v_abs_max_u > 0x4580u)) != 0,
+                false)) {
+            need_seq = true;
+            break;
+        }
 
         // ---- Phase 1: Concurrent K@S^T (warps 0..3) and balanced Q@S^T (warps 4..7) ----
         float acc_qh[2][8]{};
@@ -1526,42 +1522,64 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
             const float inv_a       = is_q ? inv_q : inv_k;
             const Pow2Combined comb = combine_pow2_pair(inv_a, inv_s);
             const float* pref_sm    = is_q ? sm.query_prefix : sm.key_prefix;
-            const float* mant_fb    = is_q ? fb.q_mant : fb.k_mant;
-#pragma unroll
-            for (int m = 0; m < 2; ++m) {
-                const int r_base =
-                    is_q ? ((m == 0 ? p_rb0 : p_rb1) * 16 + p_ms * 8) : (warp * 16 + m * 8);
-                const int r0     = r_base + c_row0;
-                const int r1     = r_base + c_row1;
-                const float pf0  = pref_sm[r0];
-                const float pf1  = pref_sm[r1];
+            const bool pf_zero_ok   = Normalize && (max_s_cur <= 4096.0f);
+            const int rb0_p1        = is_q ? (p_rb0 * 16 + p_ms * 8) : (warp * 16);
+            const int rb1_p1        = is_q ? (p_rb1 * 16 + p_ms * 8) : (warp * 16 + 8);
+            const float pf00        = pref_sm[rb0_p1 + c_row0];
+            const float pf01        = pref_sm[rb0_p1 + c_row1];
+            const float pf10        = pref_sm[rb1_p1 + c_row0];
+            const float pf11        = pref_sm[rb1_p1 + c_row1];
+            const bool p1_fast      = comb.fast && (pf00 <= 2.0f) && (pf01 <= 2.0f) &&
+                                 (pf10 <= 2.0f) && (pf11 <= 2.0f) && (pf00 > 0.0f || pf_zero_ok) &&
+                                 (pf01 > 0.0f || pf_zero_ok) && (pf10 > 0.0f || pf_zero_ok) &&
+                                 (pf11 > 0.0f || pf_zero_ok);
+            if (__builtin_expect(p1_fast, true)) {
+                const float sc = comb.scale;
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
-                    const float pf = (i & 2) ? pf1 : pf0;
-                    const float r0v = acc_qh[m][i];
-                    const float scv = r0v * comb.scale;
-                    if (__builtin_expect(
-                            comb.fast && (pf > 0.0f) && isfinite(scv) && isfinite(scv * pf),
-                            true)) {
-                        acc_qh[m][i] = scv * pf;
-                    } else if (r0v == 0.0f) {
-                        acc_qh[m][i] = 0.0f;
-                    } else {
-                        const int rr = (i & 2) ? r1 : r0;
-                        acc_qh[m][i] = apply_pow2_prefix_cold_f64(
-                            r0v, inv_a, inv_s, fb.g_prefix_f64[rr], mant_fb[rr]);
+                    acc_qh[0][i] = (acc_qh[0][i] * sc) * ((i & 2) ? pf01 : pf00);
+                    acc_qh[1][i] = (acc_qh[1][i] * sc) * ((i & 2) ? pf11 : pf10);
+                }
+            } else {
+                const double inv_as      = static_cast<double>(inv_a) * static_cast<double>(inv_s);
+                const __nv_bfloat16* raw = is_q ? args.q : args.k;
+                const int c_tok0         = c * kChunkSize64;
+                const int c_len          = args.tokens - c_tok0;
+                const float* g_base      = args.g + std::int64_t(c_tok0) * args.value_heads + head;
+#pragma unroll
+                for (int m = 0; m < 2; ++m) {
+                    const int r_base         = (m == 0) ? rb0_p1 : rb1_p1;
+                    const int r0             = r_base + c_row0;
+                    const int r1             = r_base + c_row1;
+                    const __nv_bfloat16* p0  = (r0 < c_len)
+                                                   ? raw + (std::int64_t(c_tok0 + r0) * args.qk_heads + qh) * kStateDim
+                                                   : nullptr;
+                    const __nv_bfloat16* p1  = (r1 < c_len)
+                                                   ? raw + (std::int64_t(c_tok0 + r1) * args.qk_heads + qh) * kStateDim
+                                                   : nullptr;
+                    const double s0 = inv_as * phase1_pref_cold_f64<Normalize>(
+                                                   g_base, p0, args.value_heads, min(r0 + 1, c_len));
+                    const double s1 = inv_as * phase1_pref_cold_f64<Normalize>(
+                                                   g_base, p1, args.value_heads, min(r1 + 1, c_len));
+#pragma unroll
+                    for (int i = 0; i < 8; ++i) {
+                        const float r0v = acc_qh[m][i];
+                        acc_qh[m][i]    = (r0v == 0.0f)
+                                              ? 0.0f
+                                              : static_cast<float>(static_cast<double>(r0v) *
+                                                                   ((i & 2) ? s1 : s0));
                     }
                 }
             }
         } else {
             // Exact FP64 state contraction fallback: stage FP32 state[128][32] into sm.s1 (16 KiB).
-            // sm.s0.k_h remains untouched for Phase 1b; qk.q_h remains intact in global L2.
+            // sm.s0.k_h remains untouched for Phase 1b; raw args.q/args.k/args.g are exact inputs.
             auto* state_f = reinterpret_cast<float*>(sm.s1.q_h);
             if (warp < 4) {
 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
-                    const int r0 = w_k0 + mi * 8 + c_row0;
-                    const int r1 = w_k0 + mi * 8 + c_row1;
+                    const int r0                 = w_k0 + mi * 8 + c_row0;
+                    const int r1                 = w_k0 + mi * 8 + c_row1;
                     state_f[r0 * 32 + c_col + 0] = state[mi][0];
                     state_f[r0 * 32 + c_col + 1] = state[mi][1];
                     state_f[r1 * 32 + c_col + 0] = state[mi][2];
@@ -1574,23 +1592,26 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
             }
             __syncthreads();
             const bool is_q          = warp >= 4;
-            const bool use_staged    = is_q ? ok_q : ok_k;
-            const float inv_a        = is_q ? inv_q : inv_k;
-            const half* qk_src_h     = is_q ? qk.q_h : sm.s0.k_h;
             const __nv_bfloat16* raw = is_q ? args.q : args.k;
-            const float* mant_fb     = is_q ? fb.q_mant : fb.k_mant;
+            const int c_tok0         = c * kChunkSize64;
+            const int c_len          = args.tokens - c_tok0;
+            const float* g_base      = args.g + std::int64_t(c_tok0) * args.value_heads + head;
 #pragma unroll
             for (int m = 0; m < 2; ++m) {
                 const int r_base =
                     is_q ? ((m == 0 ? p_rb0 : p_rb1) * 16 + p_ms * 8) : (warp * 16 + m * 8);
-                const int r0 = r_base + c_row0;
-                const int r1 = r_base + c_row1;
+                const int r0            = r_base + c_row0;
+                const int r1            = r_base + c_row1;
+                const __nv_bfloat16* p0 = (r0 < c_len)
+                                              ? raw + (std::int64_t(c_tok0 + r0) * args.qk_heads + qh) * kStateDim
+                                              : nullptr;
+                const __nv_bfloat16* p1 = (r1 < c_len)
+                                              ? raw + (std::int64_t(c_tok0 + r1) * args.qk_heads + qh) * kStateDim
+                                              : nullptr;
                 const float4 v0 = phase1_row_cold_f64<Normalize>(
-                    state_f, qk_src_h, raw, inv_a, fb.g_prefix_f64[r0], mant_fb[r0], use_staged,
-                    is_q, r0, c * kChunkSize64 + r0, args.tokens, args.qk_heads, qh, c_col);
+                    state_f + c_col, p0, g_base, args.value_heads, min(r0 + 1, c_len));
                 const float4 v1 = phase1_row_cold_f64<Normalize>(
-                    state_f, qk_src_h, raw, inv_a, fb.g_prefix_f64[r1], mant_fb[r1], use_staged,
-                    is_q, r1, c * kChunkSize64 + r1, args.tokens, args.qk_heads, qh, c_col);
+                    state_f + c_col, p1, g_base, args.value_heads, min(r1 + 1, c_len));
                 acc_qh[m][0] = v0.x;
                 acc_qh[m][1] = v0.y;
                 acc_qh[m][4] = v0.z;
@@ -1604,7 +1625,7 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
         __syncthreads(); // #2: q_h (s1) and s_h (s2) dead!
 
         // ---- Phase 1b: Bank-conflict-free transpose k_h -> kt_h AND R = V(SMEM) - kp*(K@S^T) ----
-#pragma unroll 1
+#pragma unroll
         for (int u = 0; u < 2; ++u) {
             const int mt     = tid + u * 256;
             const int tr     = (mt >> 5) << 2;
@@ -1917,25 +1938,43 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                     }
                 }
                 const Pow2Combined comb = combine_pow2_pair(inv_k, inv_ds);
-                const bool fast_decay   = (decay > 0.0f) || (ct.g_total <= -700.0);
+                const bool fast_decay =
+                    (decay > 0.0f) || (ct.g_total <= -700.0) || (Normalize && max_s_cur <= 4096.0f);
+                if (__builtin_expect(fast_decay && comb.fast, true)) {
+                    const float sc = comb.scale;
 #pragma unroll
-                for (int mi = 0; mi < 4; ++mi)
+                    for (int mi = 0; mi < 4; ++mi)
 #pragma unroll
-                    for (int i = 0; i < 8; ++i) {
-                        const float sv =
-                            __builtin_expect(fast_decay, true)
-                                ? fmaf(state[mi][i], decay,
-                                       apply_pow2_pair(upd[mi][i], comb, inv_k, inv_ds))
-                                : state_decay_update_cold_f64(state[mi][i], ct.g_total, upd[mi][i],
-                                                              inv_k, inv_ds);
-                        state[mi][i]   = sv;
-                        const float av = fabsf(sv);
-                        ms             = fmaxf(ms, av);
-                        if constexpr (!Normalize) {
-                            if (av > 0.f) mns = fminf(mns, av);
+                        for (int i = 0; i < 8; ++i) {
+                            const float sv = fmaf(state[mi][i], decay, upd[mi][i] * sc);
+                            state[mi][i]   = sv;
+                            const float av = fabsf(sv);
+                            ms             = fmaxf(ms, av);
+                            if constexpr (!Normalize) {
+                                if (av > 0.f) mns = fminf(mns, av);
+                            }
+                            if (!isfinite(sv)) sbd = 1u;
                         }
-                        if (!isfinite(sv)) sbd = 1u;
-                    }
+                } else {
+                    const double dec_d = (decay > 0.0f) ? static_cast<double>(decay)
+                                                        : exp_cold_f64(ct.g_total);
+                    const double u_sc = static_cast<double>(inv_k) * static_cast<double>(inv_ds);
+#pragma unroll
+                    for (int mi = 0; mi < 4; ++mi)
+#pragma unroll
+                        for (int i = 0; i < 8; ++i) {
+                            const float sv = static_cast<float>(fma(
+                                static_cast<double>(state[mi][i]), dec_d,
+                                static_cast<double>(upd[mi][i]) * u_sc));
+                            state[mi][i]   = sv;
+                            const float av = fabsf(sv);
+                            ms             = fmaxf(ms, av);
+                            if constexpr (!Normalize) {
+                                if (av > 0.f) mns = fminf(mns, av);
+                            }
+                            if (!isfinite(sv)) sbd = 1u;
+                        }
+                }
             } else {
                 const auto track = [&](float& st, float sv) {
                     st             = sv;
@@ -1946,19 +1985,20 @@ __global__ __launch_bounds__(256, 2) void recurrence64_kernel(
                     }
                     if (!isfinite(sv)) sbd = 1u;
                 };
+                const int c_tok0            = c * kChunkSize64;
+                const int c_len             = min(kChunkSize64, args.tokens - c_tok0);
+                const __nv_bfloat16* k_base = args.k + (std::int64_t(c_tok0) * args.qk_heads + qh) * kStateDim;
+                const float* d_col          = &sm.s0.p24.d_f[0][c_col];
+                const float* g_base         = args.g + std::int64_t(c_tok0) * args.value_heads + head;
 #pragma unroll
                 for (int mi = 0; mi < 4; ++mi) {
                     const int r0 = w_k0 + mi * 8 + c_row0;
                     const int r1 = w_k0 + mi * 8 + c_row1;
                     const float4 s0 = phase4_row_cold_f64<Normalize>(
-                        sm.s1.kt_h, args.k, sm.s0.p24.d_f, sm.suffix, fb.g_prefix_f64, fb.k_mant,
-                        inv_k, decay, ct.g_total, ok_k, r0, c * kChunkSize64, args.tokens,
-                        args.qk_heads, qh, c_col,
+                        k_base, d_col, g_base, args.qk_heads, args.value_heads, (c_len << 8) | r0,
                         make_float4(state[mi][0], state[mi][1], state[mi][4], state[mi][5]));
                     const float4 s1 = phase4_row_cold_f64<Normalize>(
-                        sm.s1.kt_h, args.k, sm.s0.p24.d_f, sm.suffix, fb.g_prefix_f64, fb.k_mant,
-                        inv_k, decay, ct.g_total, ok_k, r1, c * kChunkSize64, args.tokens,
-                        args.qk_heads, qh, c_col,
+                        k_base, d_col, g_base, args.qk_heads, args.value_heads, (c_len << 8) | r1,
                         make_float4(state[mi][2], state[mi][3], state[mi][6], state[mi][7]));
                     track(state[mi][0], s0.x);
                     track(state[mi][1], s0.y);

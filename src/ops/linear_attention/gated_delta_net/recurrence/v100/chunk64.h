@@ -49,19 +49,16 @@ struct alignas(256) ControlChunk64 {
     std::uint32_t pad_[36];
 };
 
-// Separate cold exact-FP32/FP64 fallback storage, never touched on the fast path.
+// Separate cold exact-FP32 fallback storage, never touched on the fast path.
 struct alignas(256) ControlFallback64 {
     float solve_f[kLowerBlocks64][256];
     float mqk_f[kLowerBlocks64][256];
-    double g_prefix_f64[kChunkSize64];
-    float q_mant[kChunkSize64];
-    float k_mant[kChunkSize64];
 };
 
 static_assert(sizeof(QkChunk64) == 32768);
 static_assert(sizeof(ControlChunk64) == 11520);
 static_assert(sizeof(ControlChunk64) % 256 == 0);
-static_assert(sizeof(ControlFallback64) == 21504);
+static_assert(sizeof(ControlFallback64) == 20480);
 static_assert(sizeof(ControlFallback64) % 256 == 0);
 
 __host__ __device__ inline int chunk64_count(int tokens) {

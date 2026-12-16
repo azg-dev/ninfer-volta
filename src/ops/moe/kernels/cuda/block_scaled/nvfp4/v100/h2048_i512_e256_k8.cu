@@ -329,45 +329,88 @@ __device__ __noinline__ double2 gate_up_fallback_bf16_f64(const __nv_bfloat16* _
     return gate_up_fallback_bf16_f64_inline(x_bf16, tok, weight, out_r);
 }
 
-__device__ __noinline__ float vector_down_t1_row_f64(const float* __restrict__ activation,
-                                                     const __nv_bfloat16* __restrict__ x_bf16,
-                                                     nvfp4::Matrix gu_w, nvfp4::Matrix down_w,
-                                                     int route, int row, float coeff, int lane) {
-    const float* xp = activation + route * I + lane * 16;
+struct VectorDownT1F64Ctx {
+    const float* activation;
+    const __nv_bfloat16* x_bf16;
+    nvfp4::Matrix gu_w;
+    nvfp4::Matrix down_w;
+    float coeff;
+    int route;
+};
+
+__device__ __noinline__ float vector_down_t1_row_f64(const VectorDownT1F64Ctx* ctx, int row,
+                                                     int lane) {
+    const float* xp        = ctx->activation + ctx->route * I + lane * 16;
+    const nvfp4::Matrix dn = ctx->down_w;
     const auto code =
-        __ldcs(reinterpret_cast<const uint2*>(down_w.codes + std::int64_t(row) * (I / 2) + lane * 8));
-    const auto sc  = __ldcs(down_w.scales + common::nvfp4_scale_byte_offset(row, lane, I));
-    const half2 s2 = fp8_pair_to_half2(sc, sc);
-    half2 w0[4], w1[4];
-    nvfp4_word_to_half2x4(code.x, s2, w0);
-    nvfp4_word_to_half2x4(code.y, s2, w1);
-    const auto get_x = [&](int idx) -> double {
-        const float v = __ldg(xp + idx);
-        if (__builtin_expect(isfinite(v), true)) return double(v);
-        const double2 gu = gate_up_fallback_bf16_f64_inline(x_bf16, 0, gu_w, lane * 16 + idx);
-        return silu_f64(gu.x) * gu.y;
-    };
-    double sum = 0.0;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const float2 p0 = __half22float2(w0[j]);
-        const float2 p1 = __half22float2(w1[j]);
-        sum = fma(get_x(j), double(p0.x), fma(get_x(j + 4), double(p0.y), sum));
-        sum = fma(get_x(j + 8), double(p1.x), fma(get_x(j + 12), double(p1.y), sum));
+        __ldcs(reinterpret_cast<const uint2*>(dn.codes + std::int64_t(row) * (I / 2) + lane * 8));
+    const auto sc    = __ldcs(dn.scales + common::nvfp4_scale_byte_offset(row, lane, I));
+    const half sc_h  = __low2half(fp8_pair_to_half2(sc, sc));
+    const half reb_h = __float2half_rn(16384.f);
+    double sum       = 0.0;
+#pragma unroll 1
+    for (int i = 0; i < 16; ++i) {
+        const float v = __ldg(xp + i);
+        double xv;
+        if (__builtin_expect(isfinite(v), true)) {
+            xv = double(v);
+        } else {
+            const int out_r        = lane * 16 + i;
+            const nvfp4::Matrix gu = ctx->gu_w;
+            const auto* xb         = ctx->x_bf16;
+            double g_acc = 0.0, u_acc = 0.0;
+#pragma unroll 1
+            for (int g = 0; g < H / 16; ++g) {
+                const uint2 gw = __ldg(reinterpret_cast<const uint2*>(
+                    gu.codes + std::int64_t(out_r) * (H / 2) + g * 8));
+                const half gsc = __low2half(fp8_pair_to_half2(
+                    __ldg(gu.scales + common::nvfp4_scale_byte_offset(out_r, g, H)), 0u));
+                const uint2 uw = __ldg(reinterpret_cast<const uint2*>(
+                    gu.codes + std::int64_t(out_r + I) * (H / 2) + g * 8));
+                const half usc = __low2half(fp8_pair_to_half2(
+                    __ldg(gu.scales + common::nvfp4_scale_byte_offset(out_r + I, g, H)), 0u));
+#pragma unroll 1
+                for (int k = 0; k < 16; ++k) {
+                    const double xk  = double(__bfloat162float(__ldg(xb + g * 16 + k)));
+                    const unsigned gn = (((k < 8) ? gw.x : gw.y) >> ((k & 7) * 4)) & 0xfu;
+                    const unsigned un = (((k < 8) ? uw.x : uw.y) >> ((k & 7) * 4)) & 0xfu;
+                    const unsigned gh = ((gn & 8u) << 12) | ((gn & 7u) << 9);
+                    const unsigned uh = ((un & 8u) << 12) | ((un & 7u) << 9);
+                    const double gw_d = double(__half2float(
+                        __hmul(__hmul(__ushort_as_half(static_cast<unsigned short>(gh)), reb_h),
+                               gsc)));
+                    const double uw_d = double(__half2float(
+                        __hmul(__hmul(__ushort_as_half(static_cast<unsigned short>(uh)), reb_h),
+                               usc)));
+                    g_acc = fma(xk, gw_d, g_acc);
+                    u_acc = fma(xk, uw_d, u_acc);
+                }
+            }
+            const double inv_d = 1.0 / double(gu.divisor);
+            xv                 = silu_f64(g_acc * inv_d) * (u_acc * inv_d);
+        }
+        const unsigned word  = (i < 8) ? code.x : code.y;
+        const unsigned nib   = (word >> ((i & 7) * 4)) & 0xfu;
+        const unsigned hbits = ((nib & 8u) << 12) | ((nib & 7u) << 9);
+        const float wf =
+            __half2float(__hmul(__hmul(__ushort_as_half(static_cast<unsigned short>(hbits)), reb_h),
+                                sc_h));
+        sum = fma(xv, double(wf), sum);
     }
 #pragma unroll
     for (int off = 16; off > 0; off >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, off);
-    return float((sum * double(coeff)) / double(down_w.divisor));
+    return float((sum * double(ctx->coeff)) / double(dn.divisor));
 }
 
 template <int Rows, class Output>
-__global__ __launch_bounds__(K * 32) void vector_down_t1(
+__global__ __launch_bounds__(K * 32, 4) void vector_down_t1(
     const float* __restrict__ activation, const __nv_bfloat16* __restrict__ x_bf16,
     ExpertMatrixDeviceView gate_up_bank, ExpertMatrixDeviceView down_bank,
     const int* __restrict__ ids, const float* __restrict__ coefficients, ExpertSubsetKind subset,
     const int* __restrict__ mask, const __nv_bfloat16* __restrict__ shared_out,
     const float* __restrict__ shared_beta, Output destination) {
     __shared__ float values[K][Rows];
+    __shared__ VectorDownT1F64Ctx f64_ctx[K];
     const int route = int(threadIdx.x) / 32;
     const int lane  = int(threadIdx.x) & 31;
     const bool live = destination.is_live(0);
@@ -407,10 +450,14 @@ __global__ __launch_bounds__(K * 32) void vector_down_t1(
                 const bool need_f64 =
                     __any_sync(0xffffffffu, any_src_nf || !isfinite(reduced) || !isfinite(out_v));
                 if (__builtin_expect(need_f64, false)) {
-                    const auto gu_w = nvfp4::resolve<true>(gate_up_bank, expert);
-                    sums[r]         = vector_down_t1_row_f64(activation, x_bf16, gu_w, weight,
-                                                             route, int(blockIdx.x) * Rows + r,
-                                                             coeff, lane);
+                    if (lane == 0) {
+                        f64_ctx[route] = {activation, x_bf16,
+                                          nvfp4::resolve<true>(gate_up_bank, expert), weight,
+                                          coeff, route};
+                    }
+                    __syncwarp();
+                    sums[r] = vector_down_t1_row_f64(&f64_ctx[route], int(blockIdx.x) * Rows + r,
+                                                     lane);
                 } else {
                     sums[r] = out_v;
                 }
