@@ -1,0 +1,50 @@
+{
+  "ranks": [
+    {
+      "rank": 0,
+      "cuda_free_before_model": null,
+      "reserve": 1073741824,
+      "shared": {
+        "weights_and_metadata": null,
+        "ple_resident": null
+      },
+      "startup": {
+        "materialization_scratch": null,
+        "initialization_workspace": null,
+        "graph_build_peak": null
+      },
+      "serving": {
+        "persistent_runtime": null,
+        "kv_and_context_metadata": null,
+        "gdn_state": null,
+        "workspace": null,
+        "ple_windows": null,
+        "collectives": null,
+        "graph_replay_pool": null
+      }
+    },
+    {
+      "rank": 1,
+      "cuda_free_before_model": null,
+      "reserve": 1073741824,
+      "shared": {
+        "weights_and_metadata": null,
+        "ple_resident": null
+      },
+      "startup": {
+        "materialization_scratch": null,
+        "initialization_workspace": null,
+        "graph_build_peak": null
+      },
+      "serving": {
+        "persistent_runtime": null,
+        "kv_and_context_metadata": null,
+        "gdn_state": null,
+        "workspace": null,
+        "ple_windows": null,
+        "collectives": null,
+        "graph_replay_pool": null
+      }
+    }
+  ]
+}
