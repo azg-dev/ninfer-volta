@@ -74,3 +74,18 @@ Use the existing `InputTransfers` lane as a candidate for copied host windows; d
 ## 2026-12-25: NVFP4 encoded shard byte reference
 
 The CPU reference splits a single synthetic NVFP4 matrix by rows or columns, derives the source offsets for packed codes and swizzled K16 scale words, and copies the FP32 matrix scalar unchanged. Tests use a separately traversed tile packer for both ranks and both axes. Local shapes that cannot be encoded with N divisible by 128 and K divisible by 64 are rejected. Partial source payloads and invalid rank IDs are rejected. Three synthetic tests passed, 28 Python tests total. This is an oracle for exact byte comparisons, not the NInfer C++ materializer, a quant numerical test, or a GPU path. It handles only one complete matrix, not fused half-tiles from multiple sources, EP2 bank ownership, Volta QPN repacking, or memory estimates. Next, compare the actual C++ encoded copies against this oracle before trusting a CUDA path.
+## 2026-12-26: production encoded-copy planner, CPU cross-check
+
+The test fixture links the C++ artifact `Reader`, `whole_tensor`, and `slice_tensor`. It uses a Python-generated two-plane NVFP4 payload plus FP32 scalar in an artifact spanning continuation files. A small independent interpreter applies the emitted `EncodedCopy` ranges, checks bounds and exact destination coverage, then compares the bytes with the Python oracle. Exact bytes matched for the retained object, two row-shard ranks, two column-shard ranks and a recomposed tile made of two 64-row ranges. The actual planner rejected an incomplete destination. No engine materializer, Volta fragment repack, worker, CUDA, or hardware path ran.
+
+On Linux with development headers that expose `STATX_DIOALIGN`, from the repository root:
+
+```sh
+g++ -std=c++20 -O1 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+  -Isrc -Iinclude -Ithird_party tools/dual_v100/nvfp4_encoded_copy_fixture.cpp \
+  src/artifact/{encoded_slice,reader,schema,formats,layouts,csf_selection}.cpp \
+  src/core/{buffer,weight_view,io/file}.cpp -o /tmp/nvfp4_encoded_copy_fixture
+python3 -m tools.dual_v100.check_nvfp4_encoded_copy /tmp/nvfp4_encoded_copy_fixture
+```
+
+The test host used older headers, so the run linked a temporary copy of `io/file.cpp` that refused direct mode at construction, leaving the production buffered read path intact. The published engine sources were not changed. The 28 Python unit tests also passed. Next: compare per-rank collective shapes and retirement ordering as a separate gate.
