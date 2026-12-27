@@ -19,6 +19,7 @@
 
 - [Release and single-card numbers](https://github.com/drcain1/ninfer-volta/releases/tag/v100-qwen4-20261216-tierb) and [maintainer's benchmark thread](https://www.reddit.com/r/v100/comments/1ymgaeg/ninfervolta_update_synced_to_upstream_3040_faster/).
 - [tuxKOH Volta implementation notes](https://github.com/tuxKOH/ninfer-v100xN/blob/master/docs/v100-implementation.md), reviewed at `fa7dcf8700c28bd19a6d1bf5959a0f2bdb71e681`: useful SM70 TP2 transport, packed-kernel and fixture precedent. Its [Qwen4 release notes](https://github.com/tuxKOH/ninfer-v100xN/blob/master/docs/qwen4-release.md) document Qwen4 on four 16 GiB SXM2 V100s. Neither result validates this two-card Qwen4 design.
+- [r/v100 carrier-board discussion, 2026-12-27](discussions/2026-12-27-taobao-sxm2-carrier-boards.md): single-card experience with three Taobao SXM2-to-PCIe boards, no measurements, and what it does and does not say about a two-card host path.
 - [NVIDIA CUDA multi-GPU guide](https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/multi-gpu-systems.html) and [NCCL GPU troubleshooting](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html) for peer access and topology qualification.
 
 ## Project policy
