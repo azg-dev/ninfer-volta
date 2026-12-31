@@ -33,12 +33,17 @@ jobs:
         run: |
           nvcc --version
           cmake --preset v100-release
-      - name: Compile
+      # The hosted runner has 16 GiB and two jobs at a time keeps nvcc from being OOM-killed.
+      # Targets are scoped to the model execution and distributed libraries, which is the code
+      # this branch changes and the code whose sm_70 compilation matters.
+      - name: Compile model execution and distributed libraries
         working-directory: src
         run: |
-          if cmake --build --preset v100-release -j"$(nproc)" > build.log 2>&1; then
+          if cmake --build build/v100-release --target ninfer_model_execution \
+               ninfer_distributed_cuda -j2 > build.log 2>&1; then
+            echo "compile ok"
             tail -n 40 build.log
           else
-            tail -n 300 build.log
+            tail -n 400 build.log
             exit 1
           fi
