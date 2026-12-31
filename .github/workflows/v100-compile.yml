@@ -33,22 +33,33 @@ jobs:
         run: |
           nvcc --version
           cmake --preset v100-release
-      # The hosted runner has 16 GiB, so two jobs at a time keeps nvcc from being OOM-killed.
-      # Stage 1 is the model execution library, which holds the Qwen4 code this branch touches.
-      - name: Compile model execution (distributed off)
+      # A full library build is not viable on a 16 GiB hosted runner: nvcc was OOM-killed on the
+      # fp8 causal-attention translation unit after 456 of 914 targets. Compile only the Qwen4
+      # translation units this branch touches, as individual object targets, one at a time.
+      - name: Compile the Qwen4 translation units for sm_70
         working-directory: src
         run: |
-          if cmake --build build/v100-release --target ninfer_model_execution \
-               -j2 > build.log 2>&1; then
-            echo "model execution compiled for sm_70"
-            tail -n 20 build.log
+          build=build/v100-release
+          files="qwen4/load.cpp qwen4/parallel/plan.cpp qwen4/parallel/preparation.cpp"
+          files="$files qwen4/program/planning.cpp qwen4/execution/text.cpp qwen4/execution/mtp.cpp"
+          objects=""
+          for f in $files; do
+            obj=$(ninja -C "$build" -t targets all 2>/dev/null \
+                  | grep -o "src/models/CMakeFiles/ninfer_model_execution.dir/$f\.o" | head -1)
+            if [ -z "$obj" ]; then echo "no object target for $f"; exit 1; fi
+            objects="$objects $obj"
+          done
+          echo "building:$objects"
+          if ninja -C "$build" -j1 $objects > build.log 2>&1; then
+            echo "Qwen4 translation units compiled for sm_70"
+            tail -n 15 build.log
           else
-            tail -n 400 build.log
+            tail -n 300 build.log
             exit 1
           fi
 
-      # Stage 2 needs NCCL headers and library. It is allowed to fail so the job verdict still
-      # reflects stage 1, and the log shows whether this image can build the distributed path.
+      # Needs NCCL headers and library. Allowed to fail so the job verdict reflects the Qwen4
+      # compile above, while the log still shows whether this image can build the distributed path.
       - name: Compile distributed communication (needs NCCL)
         continue-on-error: true
         working-directory: src
@@ -57,4 +68,4 @@ jobs:
             -DCMAKE_BUILD_TYPE=Release -DNINFER_TARGET=v100 \
             -DNINFER_ENABLE_DISTRIBUTED=ON \
             -DNINFER_BUILD_ENGINE=ON -DNINFER_BUILD_APPS=OFF -DBUILD_TESTING=OFF
-          cmake --build build/v100-distributed --target ninfer_distributed_cuda -j2
+          cmake --build build/v100-distributed --target ninfer_distributed_cuda -j1
