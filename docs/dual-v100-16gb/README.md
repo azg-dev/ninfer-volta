@@ -154,3 +154,15 @@ A local userspace toolkit turned out to be the wrong route. `nvcc` 12.6.68 does 
 So the compile check is a CI job instead: [`.github/workflows/v100-compile.yml`](../../.github/workflows/v100-compile.yml) runs on a hosted runner inside `nvidia/cuda:12.9.1-devel-ubuntu24.04` with no GPU, configures the `v100-release` preset, and builds `ninfer_model_execution`, which is the library holding the Qwen4 execution code this branch touches. A second, non-blocking stage configures with `NINFER_ENABLE_DISTRIBUTED=ON` and builds `ninfer_distributed_cuda`, so the log shows whether the image can build the distributed path at all.
 
 Getting there took three failures worth recording, because each one would waste an hour again: the 12.6 image fails configure on the CUDA version, the container's default shell is `dash` so `set -o pipefail` aborts the step, and a full `-j4` build of every target was OOM-killed on the 16 GiB runner after 86 minutes. The job now builds two targets at a time and prints the log tail on failure. At the time of writing the scoped build is still running, so this section records the harness and the CUDA constraint, not a compile result.
+
+## 2026-12-31 (later): the Qwen4 sources and the NCCL library compile for sm_70
+
+The CI job now passes, and the evidence is narrow enough to state precisely. Run [52933205844](https://github.com/azg-dev/ninfer-volta/actions/runs/52933205844) on commit `5b7a4337`, inside `nvidia/cuda:12.9.1-devel-ubuntu24.04`, with CUDA 12.9.86 and NCCL 2.27.3, no GPU attached:
+
+- Eight Qwen4 translation units compiled for `sm_70`: `load.cpp`, `parallel/plan.cpp`, `parallel/weights.cpp`, `program/planning.cpp`, `program/ple_driver.cpp`, `execution/text.cpp`, `execution/mtp.cpp` and `startup.cpp`. They build in 27 seconds, in the `ninfer_model_loading` and `ninfer_model_execution` libraries.
+- The distributed library compiled and linked: `communication/nccl.cpp` built and `libninfer_distributed_cuda.so` linked against the image's NCCL.
+- In the earlier full-library attempt, 456 of 914 targets compiled with no compiler error before the runner ran out of memory and killed nvcc on the fp8 causal-attention translation unit. That run is evidence that the ops sources, including `.cu` files, compile for `sm_70` up to that point, not that they all do.
+
+What this does not prove: the ops kernel library was never built to completion, so sm_70 compilation of every kernel remains unproven; nothing was executed; and no artifact, GPU, peer path or memory fit was involved. It is the first time this branch has evidence that its own model code compiles for the V100 target rather than just reading correctly.
+
+Run it from the repository's Actions tab, or `gh workflow run v100-compile`. The job takes about two minutes now that it is scoped.
