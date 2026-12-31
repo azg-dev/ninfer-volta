@@ -11,7 +11,7 @@ on:
 jobs:
   compile:
     runs-on: ubuntu-latest
-    container: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
     timeout-minutes: 180
     steps:
       - name: Toolchain
