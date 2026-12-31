@@ -1,8 +1,13 @@
 name: v100-compile
 
 # Compile-only sm_70 check for the dual-V100 branch. No GPU is used or required: the job only
-# proves that the engine, models and ops compile for the V100 target with CUDA 12.6. It is the
-# cheap substitute for a local toolkit, not hardware validation.
+# proves that the Qwen4 sources compile for the V100 target with CUDA 12.9. It is the cheap
+# substitute for a local toolkit, not hardware validation.
+#
+# A full build is not viable here: the hosted runner has 16 GiB and nvcc was OOM-killed on the
+# fp8 causal-attention translation unit after 456 of 914 targets, even at -j2. So the job
+# compiles only the Qwen4 translation units this branch touches, as individual object targets,
+# one at a time. The V100 target itself requires CUDA 12.8 or 12.9 (cmake/NinferPlatform.cmake).
 on:
   push:
     branches: [experiment/dual-v100-16gb]
@@ -33,20 +38,22 @@ jobs:
         run: |
           nvcc --version
           cmake --preset v100-release
-      # A full library build is not viable on a 16 GiB hosted runner: nvcc was OOM-killed on the
-      # fp8 causal-attention translation unit after 456 of 914 targets. Compile only the Qwen4
-      # translation units this branch touches, as individual object targets, one at a time.
       - name: Compile the Qwen4 translation units for sm_70
         working-directory: src
         run: |
           build=build/v100-release
           files="qwen4/load.cpp qwen4/parallel/plan.cpp qwen4/parallel/preparation.cpp"
           files="$files qwen4/program/planning.cpp qwen4/execution/text.cpp qwen4/execution/mtp.cpp"
+          ninja -C "$build" -t targets all 2>/dev/null | grep -o "[^ :]*qwen4[^ :]*\.o" | sort -u > all-objects.txt
+          echo "qwen4 object targets: $(wc -l < all-objects.txt)"
           objects=""
           for f in $files; do
-            obj=$(ninja -C "$build" -t targets all 2>/dev/null \
-                  | grep -o "src/models/CMakeFiles/ninfer_model_execution.dir/$f\.o" | head -1)
-            if [ -z "$obj" ]; then echo "no object target for $f"; exit 1; fi
+            obj=$(grep -E "/${f}\.o$" all-objects.txt | head -1)
+            if [ -z "$obj" ]; then
+              echo "no object target for $f"
+              cat all-objects.txt
+              exit 1
+            fi
             objects="$objects $obj"
           done
           echo "building:$objects"
@@ -57,7 +64,6 @@ jobs:
             tail -n 300 build.log
             exit 1
           fi
-
       # Needs NCCL headers and library. Allowed to fail so the job verdict reflects the Qwen4
       # compile above, while the log still shows whether this image can build the distributed path.
       - name: Compile distributed communication (needs NCCL)
