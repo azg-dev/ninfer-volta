@@ -36,5 +36,9 @@ jobs:
       - name: Compile
         working-directory: src
         run: |
-          set -o pipefail
-          cmake --build --preset v100-release -j"$(nproc)" 2>&1 | tail -n 300
+          if cmake --build --preset v100-release -j"$(nproc)" > build.log 2>&1; then
+            tail -n 40 build.log
+          else
+            tail -n 300 build.log
+            exit 1
+          fi
