@@ -42,8 +42,11 @@ jobs:
         working-directory: src
         run: |
           build=build/v100-release
-          files="qwen4/load.cpp qwen4/parallel/plan.cpp qwen4/parallel/preparation.cpp"
-          files="$files qwen4/program/planning.cpp qwen4/execution/text.cpp qwen4/execution/mtp.cpp"
+          # parallel/preparation.cpp is not part of this build, so the list names only units the
+          # release configuration actually compiles.
+          files="qwen4/load.cpp qwen4/parallel/plan.cpp qwen4/parallel/weights.cpp"
+          files="$files qwen4/program/planning.cpp qwen4/program/ple_driver.cpp"
+          files="$files qwen4/execution/text.cpp qwen4/execution/mtp.cpp qwen4/startup.cpp"
           ninja -C "$build" -t targets all 2>/dev/null | grep -o "[^ :]*qwen4[^ :]*\.o" | sort -u > all-objects.txt
           echo "qwen4 object targets: $(wc -l < all-objects.txt)"
           objects=""
