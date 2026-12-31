@@ -1,0 +1,40 @@
+name: v100-compile
+
+# Compile-only sm_70 check for the dual-V100 branch. No GPU is used or required: the job only
+# proves that the engine, models and ops compile for the V100 target with CUDA 12.6. It is the
+# cheap substitute for a local toolkit, not hardware validation.
+on:
+  push:
+    branches: [experiment/dual-v100-16gb]
+  workflow_dispatch:
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.6.3-devel-ubuntu24.04
+    timeout-minutes: 180
+    steps:
+      - name: Toolchain
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config cmake git ca-certificates \
+            libhwloc-dev liburing-dev libjpeg-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+            libcurl4-openssl-dev
+      - name: Checkout
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Configure V100 release
+        working-directory: src
+        run: |
+          nvcc --version
+          cmake --preset v100-release
+      - name: Compile
+        working-directory: src
+        run: |
+          set -o pipefail
+          cmake --build --preset v100-release -j"$(nproc)" 2>&1 | tail -n 300
