@@ -78,3 +78,50 @@ jobs:
             -DNINFER_ENABLE_DISTRIBUTED=ON \
             -DNINFER_BUILD_ENGINE=ON -DNINFER_BUILD_APPS=OFF -DBUILD_TESTING=OFF
           cmake --build build/v100-distributed --target ninfer_distributed_cuda -j1
+
+  # The ops kernel library is the other half of the compile gate, and a single job cannot build
+  # it: nvcc is OOM-killed on the fp8 causal-attention unit on a 16 GiB runner. Four shards, one
+  # object at a time, each on its own runner, get through the whole library instead.
+  ops-compile:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3]
+    steps:
+      - name: Toolchain
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config cmake git ca-certificates \
+            libhwloc-dev liburing-dev libjpeg-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+            libcurl4-openssl-dev
+      - name: Checkout
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Configure V100 release
+        working-directory: src
+        run: |
+          nvcc --version
+          cmake --preset v100-release
+      - name: Compile ops shard
+        working-directory: src
+        run: |
+          build=build/v100-release
+          ninja -C "$build" -t targets all 2>/dev/null \
+            | grep -o "[^ :]*ninfer_ops\.dir[^ :]*\.o" | sort -u > ops.txt
+          echo "ops object targets: $(wc -l < ops.txt)"
+          awk -v s="${{ matrix.shard }}" -v n=4 'NR % n == s' ops.txt > shard.txt
+          echo "shard ${{ matrix.shard }}: $(wc -l < shard.txt) targets"
+          if ninja -C "$build" -j1 $(cat shard.txt) > build.log 2>&1; then
+            echo "shard ${{ matrix.shard }} compiled for sm_70"
+          else
+            tail -n 250 build.log
+            exit 1
+          fi
