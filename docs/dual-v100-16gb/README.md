@@ -166,3 +166,13 @@ The CI job now passes, and the evidence is narrow enough to state precisely. Run
 What this does not prove: the ops kernel library was never built to completion, so sm_70 compilation of every kernel remains unproven; nothing was executed; and no artifact, GPU, peer path or memory fit was involved. It is the first time this branch has evidence that its own model code compiles for the V100 target rather than just reading correctly.
 
 Run it from the repository's Actions tab, or `gh workflow run v100-compile`. The job takes about two minutes now that it is scoped.
+
+## 2027-01-01: the ops kernel library compiles for sm_70, except one attention unit
+
+Run [53111505877](https://github.com/azg-dev/ninfer-volta/actions/runs/53111505877) on commit `d09eba31` splits the ops library into four CI shards, each building one object at a time on its own 16 GiB runner. Three shards passed and one failed, and the failure is the runner rather than the code.
+
+- 436 ops object targets in total, 109 per shard. Shards 0, 1 and 2 compiled all of theirs for `sm_70`: 327 targets, no compiler errors, including the causal attention, softmax attention, RMSNorm, RoPE, GEMV and PLE kernel families.
+- Shard 3 compiled 91 of its 109 and then `softmax_attention/dense/causal_cache/k8v4/launch.cu` was killed by the runner's memory limit. It is the same class of unit that killed the earlier full build (`fp8/launch.cu`), and both are killed rather than reported as errors, so this is nvcc running out of memory on a 16 GiB hosted runner, not a source problem. The remaining 18 targets in that shard never got their turn.
+- Together with the Qwen4 units from the same run, that is 418 of 436 ops objects plus eight model objects compiling for `sm_70` on CUDA 12.9.86.
+
+What is still open on this gate: the 18 unbuilt ops targets, of which one is known to need more memory than the hosted runner has. A machine with more RAM, a larger runner, or a lower ptxas optimisation level for that one unit would close it. No kernel has been executed, and none of this says anything about correctness or speed.
