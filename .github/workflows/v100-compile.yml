@@ -134,7 +134,7 @@ jobs:
   ops-tail:
     runs-on: ubuntu-latest
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
-    timeout-minutes: 120
+    timeout-minutes: 150
     continue-on-error: true
     steps:
       - name: Toolchain
@@ -176,14 +176,16 @@ jobs:
       - name: Retry the killed unit with ptxas optimisation off
         working-directory: src
         continue-on-error: true
-        timeout-minutes: 40
+        timeout-minutes: 85
         run: |
           build=build/v100-release
           killed=src/ops/CMakeFiles/ninfer_ops.dir/softmax_attention/dense/causal_cache/k8v4/launch.cu.o
           # Let ninja run its own command line for this object and hand nvcc one extra flag, so the
           # object still lands where the build expects it. Rewriting the command by hand is how the
           # first attempt died: it lost the build directory and nvcc could not open its .d file.
-          if NVCC_APPEND_FLAGS="-Xptxas -O0" timeout 1800 ninja -C "$build" -j1 "$killed" > retry.log 2>&1; then
+          # Thirty minutes was not enough at -O0: the unit was still compiling when the timeout
+          # fired, with no OOM kill, so this gives it seventy-five.
+          if NVCC_APPEND_FLAGS="-Xptxas -O0" timeout 4500 ninja -C "$build" -j1 "$killed" > retry.log 2>&1; then
             echo "k8v4 causal-attention unit compiled at -Xptxas -O0"
             grep -o '\[[0-9]*/[0-9]*\]' retry.log | tail -1
           else
