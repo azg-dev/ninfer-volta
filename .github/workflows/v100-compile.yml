@@ -126,9 +126,11 @@ jobs:
             exit 1
           fi
 
-  # Shard 3 stopped at object 91 of 109 when the runner killed nvcc on one attention unit.
-  # This job builds the 18 targets that never got their turn, so the record says exactly which
-  # objects are unbuilt instead of leaving a range. It is allowed to fail: the point is the log.
+  # Shard 3 stops at object 91 of 109 when the runner kills nvcc on the k8v4 causal-attention
+  # unit, and a serial ninja run stops there, so the targets behind it never get their turn. This
+  # job builds those separately with -k 0 so one kill cannot mask the rest, and then retries the
+  # killed unit on its own with ptxas optimisation off, which is the cheapest thing that might fit
+  # it in 16 GiB. It is allowed to fail: the point is the record of which objects are unbuilt.
   ops-tail:
     runs-on: ubuntu-latest
     container: nvidia/cuda:12.9.1-devel-ubuntu24.04
@@ -152,20 +154,35 @@ jobs:
       - name: Configure V100 release
         working-directory: src
         run: cmake --preset v100-release
-      - name: Compile the ops targets shard 3 never reached
+      - name: Compile the ops targets behind the killed unit
         working-directory: src
         run: |
           build=build/v100-release
+          killed=src/ops/CMakeFiles/ninfer_ops.dir/softmax_attention/dense/causal_cache/k8v4/launch.cu.o
           ninja -C "$build" -t targets all 2>/dev/null \
             | grep -o "[^ :]*ninfer_ops\.dir[^ :]*\.o" | sort -u > ops.txt
-          awk 'NR % 4 == 3' ops.txt | tail -n +92 > tail.txt
-          echo "tail targets: $(wc -l < tail.txt)"
+          awk 'NR % 4 == 3' ops.txt | tail -n +92 | grep -v -x -F "$killed" > tail.txt
+          echo "targets behind the killed unit: $(wc -l < tail.txt)"
           cat tail.txt
-          if ninja -C "$build" -j1 $(cat tail.txt) > build.log 2>&1; then
-            echo "all remaining ops targets compiled for sm_70"
+          # -k 0 keeps going after a failure, so one killed unit cannot hide the rest.
+          if ninja -C "$build" -j1 -k 0 $(cat tail.txt) > build.log 2>&1; then
+            echo "every target behind the killed unit compiled for sm_70"
           else
-            echo "some remaining targets failed; built so far:"
-            grep -o '\[[0-9]*/[0-9]*\]' build.log | tail -1
+            echo "some of these targets failed:"
+            grep -E 'FAILED:|Killed|error:' build.log | head -40
             tail -n 200 build.log
             exit 1
           fi
+      - name: Retry the killed unit with ptxas optimisation off
+        working-directory: src
+        continue-on-error: true
+        run: |
+          build=build/v100-release
+          killed=src/ops/CMakeFiles/ninfer_ops.dir/softmax_attention/dense/causal_cache/k8v4/launch.cu.o
+          # Take the compiler line the build would run for this object and lower ptxas effort.
+          ninja -C "$build" -t commands "$killed" | grep 'launch.cu' | tail -1 > nvcc.txt
+          sed -e 's#-o [^ ]*launch\.cu\.o#-Xptxas -O0 -o /tmp/k8v4-launch.o#' nvcc.txt > nvcc-o0.sh
+          echo "retry command:"; cut -c1-400 nvcc-o0.sh
+          sh nvcc-o0.sh && echo "k8v4 causal-attention unit compiled at -Xptxas -O0" \
+            || echo "k8v4 causal-attention unit still does not fit the hosted runner"
+          ls -l /tmp/k8v4-launch.o 2>/dev/null || true
