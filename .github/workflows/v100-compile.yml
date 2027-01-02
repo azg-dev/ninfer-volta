@@ -180,10 +180,14 @@ jobs:
         run: |
           build=build/v100-release
           killed=src/ops/CMakeFiles/ninfer_ops.dir/softmax_attention/dense/causal_cache/k8v4/launch.cu.o
-          # Take the compiler line the build would run for this object and lower ptxas effort.
-          ninja -C "$build" -t commands "$killed" | grep 'launch.cu' | tail -1 > nvcc.txt
-          sed -e 's#-o [^ ]*launch\.cu\.o#-Xptxas -O0 -o /tmp/k8v4-launch.o#' nvcc.txt > nvcc-o0.sh
-          echo "retry command:"; cut -c1-400 nvcc-o0.sh
-          sh nvcc-o0.sh && echo "k8v4 causal-attention unit compiled at -Xptxas -O0" \
-            || echo "k8v4 causal-attention unit still does not fit the hosted runner"
-          ls -l /tmp/k8v4-launch.o 2>/dev/null || true
+          # Let ninja run its own command line for this object and hand nvcc one extra flag, so the
+          # object still lands where the build expects it. Rewriting the command by hand is how the
+          # first attempt died: it lost the build directory and nvcc could not open its .d file.
+          if NVCC_APPEND_FLAGS="-Xptxas -O0" timeout 1800 ninja -C "$build" -j1 "$killed" > retry.log 2>&1; then
+            echo "k8v4 causal-attention unit compiled at -Xptxas -O0"
+            grep -o '\[[0-9]*/[0-9]*\]' retry.log | tail -1
+          else
+            echo "k8v4 causal-attention unit still does not fit the hosted runner at -O0"
+            grep -E 'FAILED:|Killed|error:|fatal' retry.log | head -20
+            tail -n 40 retry.log
+          fi
