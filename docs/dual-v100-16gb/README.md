@@ -176,3 +176,11 @@ Run [53111505877](https://github.com/azg-dev/ninfer-volta/actions/runs/531115058
 - Together with the Qwen4 units from the same run, that is 418 of 436 ops objects plus eight model objects compiling for `sm_70` on CUDA 12.9.86.
 
 What is still open on this gate: the 18 unbuilt ops targets, of which one is known to need more memory than the hosted runner has. A machine with more RAM, a larger runner, or a lower ptxas optimisation level for that one unit would close it. No kernel has been executed, and none of this says anything about correctness or speed.
+
+## 2027-01-02: which experts and which intermediate slice each rank owns
+
+The two-rank MoE split in `src/models/qwen4/parallel/plan.cpp:35-51` has two regimes, and they are easy to confuse because both are described as expert parallelism. With EP over two ranks the expert ids are the axis: rank `r` takes indices `r, r+2, r+4, ...`, each id is remapped through the layer's priority order when the artifact carries one, and the list is sorted. Each rank then keeps the full intermediate width for its own experts. With `ep_size == 1` the width is the axis instead: every rank keeps every expert and takes one contiguous half of the intermediate.
+
+`tools/dual_v100/expert_ownership.py` computes both regimes from the artifact's v3 text config and reports coverage as named gaps instead of raising, so a shape that does not divide or an id that appears twice shows up as a sentence rather than a traceback. Under EP2 the check is that the ids cover every expert exactly once; under EP1 it is that both ranks hold the whole set and that the two ranges tile the global width with no gap or overlap. It also reports how many experts and how many intermediate columns land on each rank, which is the arithmetic a bank-placement or memory-fit question starts from. Six new CPU tests, 45 in the `tools/dual_v100` suite, all passing.
+
+What it does not do: it does not read weights, predict where a bank is placed or whether a bank is offloaded, recover the priority table's contents from a real artifact, or say who owns the shared expert and the router. It is arithmetic on metadata, and it says nothing about what the loader actually does with these numbers.
