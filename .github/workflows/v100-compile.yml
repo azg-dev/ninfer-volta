@@ -176,6 +176,7 @@ jobs:
       - name: Retry the killed unit with ptxas optimisation off
         working-directory: src
         continue-on-error: true
+        timeout-minutes: 40
         run: |
           build=build/v100-release
           killed=src/ops/CMakeFiles/ninfer_ops.dir/softmax_attention/dense/causal_cache/k8v4/launch.cu.o
