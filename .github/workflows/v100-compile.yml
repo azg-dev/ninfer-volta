@@ -12,6 +12,11 @@ on:
   push:
     branches: [experiment/dual-v100-16gb]
   workflow_dispatch:
+    inputs:
+      retry_k8v4:
+        description: 'Retry the k8v4 causal-attention unit at -Xptxas -O0 (slow, needs a big runner)'
+        type: boolean
+        default: false
 
 jobs:
   compile:
@@ -173,7 +178,11 @@ jobs:
             tail -n 200 build.log
             exit 1
           fi
+      # Off by default: the unit was killed again at -O0 with a 75-minute budget, so a push no
+      # longer spends an hour on it. Dispatch the workflow with retry_k8v4 to try again on a
+      # larger runner or after a toolchain change.
       - name: Retry the killed unit with ptxas optimisation off
+        if: github.event_name == 'workflow_dispatch' && inputs.retry_k8v4
         working-directory: src
         continue-on-error: true
         timeout-minutes: 85
