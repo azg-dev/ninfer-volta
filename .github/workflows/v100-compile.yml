@@ -125,3 +125,47 @@ jobs:
             tail -n 250 build.log
             exit 1
           fi
+
+  # Shard 3 stopped at object 91 of 109 when the runner killed nvcc on one attention unit.
+  # This job builds the 18 targets that never got their turn, so the record says exactly which
+  # objects are unbuilt instead of leaving a range. It is allowed to fail: the point is the log.
+  ops-tail:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.9.1-devel-ubuntu24.04
+    timeout-minutes: 120
+    continue-on-error: true
+    steps:
+      - name: Toolchain
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config cmake git ca-certificates \
+            libhwloc-dev liburing-dev libjpeg-dev \
+            libavformat-dev libavcodec-dev libavutil-dev libswscale-dev \
+            libcurl4-openssl-dev
+      - name: Checkout
+        run: |
+          git clone --depth 1 --branch "${GITHUB_REF_NAME}" \
+            "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" src
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+      - name: Configure V100 release
+        working-directory: src
+        run: cmake --preset v100-release
+      - name: Compile the ops targets shard 3 never reached
+        working-directory: src
+        run: |
+          build=build/v100-release
+          ninja -C "$build" -t targets all 2>/dev/null \
+            | grep -o "[^ :]*ninfer_ops\.dir[^ :]*\.o" | sort -u > ops.txt
+          awk 'NR % 4 == 3' ops.txt | tail -n +92 > tail.txt
+          echo "tail targets: $(wc -l < tail.txt)"
+          cat tail.txt
+          if ninja -C "$build" -j1 $(cat tail.txt) > build.log 2>&1; then
+            echo "all remaining ops targets compiled for sm_70"
+          else
+            echo "some remaining targets failed; built so far:"
+            grep -o '\[[0-9]*/[0-9]*\]' build.log | tail -1
+            tail -n 200 build.log
+            exit 1
+          fi
